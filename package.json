@@ -1,0 +1,44 @@
+{
+  "name": "yclip",
+  "version": "0.1.0",
+  "description": "yclip — a fast macOS clipboard history manager.",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "electron .",
+    "dev": "electron .",
+    "pack": "electron-builder --dir",
+    "dist": "electron-builder --mac dmg zip"
+  },
+  "keywords": [
+    "clipboard",
+    "macos",
+    "ai",
+    "electron"
+  ],
+  "author": "Codex",
+  "license": "MIT",
+  "devDependencies": {
+    "electron": "^31.7.7",
+    "electron-builder": "^24.13.3"
+  },
+  "build": {
+    "appId": "com.local.yclip",
+    "productName": "yclip",
+    "asar": false,
+    "mac": {
+      "category": "public.app-category.productivity",
+      "identity": null,
+      "target": [
+        "dmg",
+        "zip"
+      ]
+    },
+    "files": [
+      "src/**/*",
+      "package.json"
+    ],
+    "directories": {
+      "output": "release"
+    }
+  }
+}

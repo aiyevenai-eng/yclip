@@ -1,0 +1,957 @@
+const state = {
+  items: [],
+  filter: 'all',
+  query: '',
+  selected: new Set(),
+  focusedId: '',
+  keyboardFocusVisible: false,
+  mode: 'markdown',
+  view: localStorage.getItem('clipView') || 'list',
+  paused: false,
+  detailId: null,
+  imageFitMode: 'fit',
+  groupImageIndex: 0,
+  openMenuId: null,
+  contextMenuId: null
+};
+
+let imageClickTimer;
+let lastItemClick = {
+  id: '',
+  time: 0
+};
+
+const filterOrder = ['all', 'text', 'code', 'link', 'image', 'favorite'];
+
+const els = {
+  items: document.querySelector('#items'),
+  empty: document.querySelector('#emptyState'),
+  search: document.querySelector('#searchInput'),
+  clearSearch: document.querySelector('#clearSearch'),
+  countText: document.querySelector('#countText'),
+  selectedCount: document.querySelector('#selectedCount'),
+  selectionBar: document.querySelector('#selectionBar'),
+  clearSelection: document.querySelector('#clearSelection'),
+  status: document.querySelector('#statusText'),
+  copyAI: document.querySelector('#copyAI'),
+  copyOne: document.querySelector('#copyOne'),
+  contextMenu: document.querySelector('#contextMenu'),
+  pauseBtn: document.querySelector('#pauseBtn'),
+  clearBtn: document.querySelector('#clearBtn'),
+  settingsBtn: document.querySelector('#settingsBtn'),
+  detailOverlay: document.querySelector('#detailOverlay'),
+  detailKind: document.querySelector('#detailKind'),
+  detailMeta: document.querySelector('#detailMeta'),
+  detailBody: document.querySelector('#detailBody'),
+  detailFit: document.querySelector('#detailFit'),
+  detailCopy: document.querySelector('#detailCopy'),
+  detailAI: document.querySelector('#detailAI'),
+  detailClose: document.querySelector('#detailClose'),
+  settingsOverlay: document.querySelector('#settingsOverlay'),
+  settingsClose: document.querySelector('#settingsClose'),
+  shortcutOne: document.querySelector('#shortcutOne'),
+  shortcutTwo: document.querySelector('#shortcutTwo'),
+  launchAtLogin: document.querySelector('#launchAtLogin'),
+  defaultView: document.querySelector('#defaultView'),
+  settingsHint: document.querySelector('#settingsHint'),
+  settingsSave: document.querySelector('#settingsSave')
+};
+
+function formatTime(value) {
+  const date = new Date(value);
+  const diff = Date.now() - date.getTime();
+  if (diff < 60_000) return '刚刚';
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`;
+  return date.toLocaleDateString('zh-CN', { month: 'short', day: 'numeric' });
+}
+
+function kindLabel(kind) {
+  return {
+    text: '文本',
+    code: '代码',
+    link: '链接',
+    image: '图片',
+    imageGroup: '组合图片',
+    html: 'HTML',
+    path: '路径',
+    group: '组合'
+  }[kind] || kind;
+}
+
+function visibleItems() {
+  const query = state.query.toLowerCase();
+  return state.items
+    .filter((item) => {
+      if (state.filter === 'favorite') return item.favorite;
+      if (state.filter === 'all') return true;
+      if (state.filter === 'image') return item.kind === 'image' || item.kind === 'imageGroup';
+      return item.kind === state.filter;
+    })
+    .filter((item) => {
+      if (!query) return true;
+      return [item.title, item.text, item.html, item.kind, ...(item.tags || [])].join(' ').toLowerCase().includes(query);
+    })
+    .sort((a, b) => Number(b.pinned) - Number(a.pinned));
+}
+
+function ensureFocusedItem(items = visibleItems()) {
+  if (!items.length) {
+    state.focusedId = '';
+    return '';
+  }
+  if (state.keyboardFocusVisible && (!state.focusedId || !items.some((item) => item.id === state.focusedId))) {
+    state.focusedId = items[0].id;
+  }
+  return state.focusedId;
+}
+
+function syncFocusedElements(previousId = '') {
+  if (previousId) {
+    els.items.querySelector(`[data-id="${CSS.escape(previousId)}"]`)?.classList.remove('focused');
+  }
+  els.items.querySelectorAll('.focused').forEach((element) => {
+    if (element.dataset.id !== state.focusedId) element.classList.remove('focused');
+  });
+  if (state.keyboardFocusVisible && state.focusedId) {
+    els.items.querySelector(`[data-id="${CSS.escape(state.focusedId)}"]`)?.classList.add('focused');
+  }
+}
+
+function hideKeyboardFocus() {
+  if (!state.keyboardFocusVisible) return;
+  state.keyboardFocusVisible = false;
+  syncFocusedElements();
+}
+
+function scrollFocusedIntoView() {
+  if (!state.focusedId) return;
+  const element = els.items.querySelector(`[data-id="${CSS.escape(state.focusedId)}"]`);
+  element?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}
+
+function moveFocus(offset) {
+  const items = visibleItems();
+  if (!items.length) return;
+  const previousId = state.focusedId;
+  const currentIndex = items.findIndex((item) => item.id === state.focusedId);
+  const fallbackIndex = offset < 0 ? items.length - 1 : 0;
+  const nextIndex = currentIndex < 0
+    ? fallbackIndex
+    : Math.min(items.length - 1, Math.max(0, currentIndex + offset));
+  state.focusedId = items[nextIndex].id;
+  state.keyboardFocusVisible = true;
+  syncFocusedElements(previousId);
+  scrollFocusedIntoView();
+}
+
+function setFilter(filter) {
+  state.filter = filter;
+  state.focusedId = '';
+  state.keyboardFocusVisible = false;
+  closeContextMenu();
+  render();
+  scrollFocusedIntoView();
+}
+
+function moveFilter(offset) {
+  const currentIndex = Math.max(0, filterOrder.indexOf(state.filter));
+  const nextIndex = (currentIndex + offset + filterOrder.length) % filterOrder.length;
+  setFilter(filterOrder[nextIndex]);
+}
+
+function render() {
+  const items = visibleItems();
+  ensureFocusedItem(items);
+  els.countText.textContent = `${state.items.length} 记录`;
+  updateSelectionControls();
+  els.empty.hidden = items.length > 0;
+  els.items.hidden = items.length === 0;
+  els.pauseBtn.textContent = state.paused ? '已暂停' : '监听中';
+  els.pauseBtn.classList.toggle('paused', state.paused);
+  els.items.classList.toggle('list-view', state.view === 'list');
+  els.items.classList.toggle('gallery-view', state.view === 'gallery');
+  document.querySelectorAll('.view-mode').forEach((button) => {
+    button.classList.toggle('active', button.dataset.view === state.view);
+  });
+  document.querySelectorAll('.filter').forEach((button) => {
+    button.classList.toggle('active', button.dataset.filter === state.filter);
+  });
+
+  els.items.innerHTML = items
+    .map((item) => (state.view === 'list' ? renderListItem(item) : renderGalleryItem(item)))
+    .join('');
+}
+
+function updateSelectionControls() {
+  els.selectedCount.textContent = `已选 ${state.selected.size} 条`;
+  els.copyAI.textContent = state.selected.size > 1 ? '复制组合' : '复制当前并隐藏';
+  els.selectionBar.hidden = state.selected.size === 0;
+}
+
+function updateSelectedElement(id) {
+  const itemElement = [...els.items.children].find((element) => element.dataset.id === id);
+  if (!itemElement) return;
+  const selected = state.selected.has(id);
+  itemElement.classList.toggle('selected', selected);
+  const check = itemElement.querySelector('.check');
+  if (check) check.classList.toggle('on', selected);
+}
+
+function updateSelection(id) {
+  if (state.selected.has(id)) state.selected.delete(id);
+  else state.selected.add(id);
+  state.openMenuId = null;
+  updateSelectedElement(id);
+  updateSelectionControls();
+  els.items.querySelectorAll('.row-menu.open').forEach((menu) => menu.classList.remove('open'));
+}
+
+function renderGalleryItem(item) {
+  const selected = state.selected.has(item.id);
+  const focused = state.keyboardFocusVisible && state.focusedId === item.id;
+  const galleryImage = item.imageUrl || item.groupImages?.[0]?.thumbnailUrl || item.groupImages?.[0]?.imageUrl;
+  const preview = galleryImage
+    ? `<img loading="lazy" src="${galleryImage}" draggable="true" alt="clipboard image" />`
+    : `<p>${escapeHtml(item.text || item.html || '空内容')}</p>`;
+  const tags = (item.tags || []).map((tag) => `<span>${escapeHtml(tag)}</span>`).join('');
+  return `
+    <article class="clip-card ${selected ? 'selected' : ''} ${focused ? 'focused' : ''}" data-id="${item.id}" data-kind="${item.kind}"${item.kind === 'image' || item.kind === 'imageGroup' ? ' draggable="true"' : ''}>
+      <div class="card-top">
+        <button class="check ${selected ? 'on' : ''}" data-action="select" title="选择">✓</button>
+        <div>
+          <strong>${kindLabel(item.kind)}</strong>
+          <time>${formatTime(item.createdAt)}</time>
+        </div>
+        <button class="star ${item.favorite ? 'on' : ''}" data-action="favorite" title="收藏">★</button>
+      </div>
+      <div class="preview">${preview}</div>
+      <div class="tags">${tags}</div>
+      <div class="card-actions">
+        <button data-action="copy" title="复制回系统剪贴板">复制</button>
+        <button data-action="view" title="查看完整内容">查看</button>
+        <button data-action="pin" title="固定">${item.pinned ? '取消固定' : '固定'}</button>
+        <button data-action="delete" title="删除">删除</button>
+      </div>
+    </article>
+  `;
+}
+
+function renderListItem(item) {
+  const selected = state.selected.has(item.id);
+  const focused = state.keyboardFocusVisible && state.focusedId === item.id;
+  const rowImage = item.imageUrl || item.groupImages?.[0]?.thumbnailUrl || item.groupImages?.[0]?.imageUrl;
+  const imageStack = item.kind === 'imageGroup' && item.groupImages?.length
+    ? `<div class="image-stack">${item.groupImages.slice(0, 3).map((imageItem) => `<img loading="lazy" src="${imageItem.thumbnailUrl || imageItem.imageUrl}" draggable="true" alt="clipboard image" />`).join('')}</div>`
+    : '';
+  const image = imageStack || (rowImage
+    ? `<img loading="lazy" src="${rowImage}" data-full-src="${item.imageUrl || rowImage}" draggable="true" alt="clipboard image" />`
+    : `<div class="list-kind">${kindLabel(item.kind).slice(0, 1)}</div>`);
+  const rawText = item.groupText || item.text || item.html || (rowImage ? '图片' : '空内容');
+  const text = escapeHtml(rawText);
+  const meta = [kindLabel(item.kind), ...(item.tags || []).filter((tag) => tag !== item.kind)].filter(Boolean).join(' · ');
+  const imageSizeText = item.imageSize?.width && item.imageSize?.height ? `${item.imageSize.width} x ${item.imageSize.height}` : '尺寸未知';
+  const imageGroupText = item.groupImages?.length ? `${item.groupImages.length} 张图片` : '组合图片';
+  const mainContent =
+    item.kind === 'imageGroup'
+      ? `<div class="image-row-info"><strong>组合图片</strong><span>${escapeHtml(imageGroupText)}</span></div>`
+      : item.kind === 'group'
+      ? renderGroupPreview(item)
+      : item.kind === 'image'
+        ? `<div class="image-row-info"><strong>图片</strong><span>${escapeHtml(imageSizeText)}</span></div>`
+        : `<p>${text}</p><div class="row-meta"><span>${escapeHtml(meta || '剪贴板')}</span></div>`;
+  return `
+    <article class="clip-row ${selected ? 'selected' : ''} ${focused ? 'focused' : ''}" data-id="${item.id}" data-kind="${item.kind}"${item.kind === 'image' || item.kind === 'imageGroup' ? ' draggable="true"' : ''}>
+      <button class="check ${selected ? 'on' : ''}" data-action="select" title="选择">✓</button>
+      <time>${formatTime(item.createdAt)}</time>
+      <div class="row-thumb">${image}</div>
+      <div class="row-main">${mainContent}</div>
+      <div class="row-actions">
+        <button class="icon-action" data-action="copy" title="复制回系统剪贴板">⧉</button>
+        <button class="icon-action star ${item.favorite ? 'on' : ''}" data-action="favorite" title="收藏">★</button>
+        <button class="more-btn" data-action="menu" title="更多">…</button>
+        <div class="row-menu ${state.openMenuId === item.id ? 'open' : ''}">
+          <button data-action="pin">${item.pinned ? '取消固定' : '固定'}</button>
+          <button data-action="delete">删除</button>
+        </div>
+      </div>
+    </article>
+  `;
+}
+
+function renderGroupPreview(item) {
+  const allBlocks = String(item.groupText || item.text || '')
+    .split(/\n\n(?=\d+\.\n)/)
+    .map((block) => block.replace(/^(\d+)\.\n/, '$1. ').replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+  const blocks = allBlocks.slice(0, 2);
+  const count = item.groupCount || allBlocks.length || 0;
+  const more = count > blocks.length ? `<em>+ ${count - blocks.length} 条</em>` : '';
+  const rows = blocks.map((block) => `<span>${escapeHtml(block)}</span>`).join('');
+  return `
+    <div class="group-preview">
+      <strong>组合 · ${count} 条内容</strong>
+      <div>${rows || '<span>空组合</span>'}${more}</div>
+    </div>
+  `;
+}
+
+function escapeHtml(value) {
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#039;');
+}
+
+function setItems(items) {
+  state.items = items;
+  const ids = new Set(items.map((item) => item.id));
+  state.selected = new Set([...state.selected].filter((id) => ids.has(id)));
+  if (state.detailId && !ids.has(state.detailId)) closeDetail();
+  render();
+}
+
+function findItem(id) {
+  return state.items.find((item) => item.id === id);
+}
+
+function openDetail(id) {
+  const item = findItem(id);
+  if (!item) return;
+  if (item.imageUrl) {
+    window.clipAPI.previewImage(id);
+    return;
+  }
+  if (item.kind === 'imageGroup' && item.groupImages?.length) {
+    openImageGroupDetail(item);
+    return;
+  }
+  state.detailId = id;
+  state.imageFitMode = 'fit';
+  state.groupImageIndex = 0;
+  els.detailKind.textContent = kindLabel(item.kind);
+  els.detailMeta.textContent = `${formatTime(item.createdAt)} · ${(item.tags || []).join(', ') || '无标签'}`;
+  els.detailBody.innerHTML = item.imageUrl
+    ? `<img src="${item.imageUrl}" alt="clipboard image detail" />`
+    : `<pre>${escapeHtml(item.text || item.html || '空内容')}</pre>`;
+  const panel = document.querySelector('.detail-panel');
+  panel.classList.toggle('image-detail', Boolean(item.imageUrl));
+  panel.classList.toggle('actual-size', false);
+  els.detailFit.hidden = !item.imageUrl;
+  els.detailFit.textContent = '原图';
+  els.detailOverlay.hidden = false;
+}
+
+function openImageGroupDetail(item, index = 0) {
+  state.detailId = item.id;
+  state.imageFitMode = 'fit';
+  state.groupImageIndex = Math.min(Math.max(index, 0), item.groupImages.length - 1);
+  renderImageGroupDetail();
+  els.detailOverlay.hidden = false;
+}
+
+function renderImageGroupDetail() {
+  const item = state.detailId ? findItem(state.detailId) : null;
+  if (!item?.groupImages?.length) return;
+  const images = item.groupImages;
+  const current = images[state.groupImageIndex] || images[0];
+  const sizeText = current.imageSize?.width && current.imageSize?.height
+    ? `${current.imageSize.width} x ${current.imageSize.height}`
+    : '尺寸未知';
+  els.detailKind.textContent = '组合图片';
+  els.detailMeta.textContent = `${formatTime(item.createdAt)} · ${images.length} 张 · 当前 ${state.groupImageIndex + 1}/${images.length} · ${sizeText}`;
+  els.detailBody.innerHTML = `
+    <section class="group-viewer">
+      <div class="group-stage">
+        <button class="group-nav prev" data-group-action="prev" title="上一张">‹</button>
+        <img src="${current.imageUrl || current.thumbnailUrl}" alt="group image ${state.groupImageIndex + 1}" />
+        <button class="group-nav next" data-group-action="next" title="下一张">›</button>
+      </div>
+      <div class="group-strip" aria-label="组合图片缩略图">
+        ${images.map((image, index) => `
+          <button class="${index === state.groupImageIndex ? 'active' : ''}" data-group-index="${index}" title="第 ${index + 1} 张">
+            <img src="${image.thumbnailUrl || image.imageUrl}" alt="thumbnail ${index + 1}" />
+            <span>${index + 1}</span>
+          </button>
+        `).join('')}
+      </div>
+    </section>
+  `;
+  const panel = document.querySelector('.detail-panel');
+  panel.classList.add('image-detail', 'group-image-detail');
+  panel.classList.toggle('actual-size', false);
+  els.detailFit.hidden = true;
+}
+
+function closeContextMenu() {
+  state.contextMenuId = null;
+  els.contextMenu.hidden = true;
+  els.contextMenu.innerHTML = '';
+}
+
+function openContextMenu(id, x, y) {
+  const item = findItem(id);
+  if (!item) return;
+  const hasSelectionAction = state.selected.size > 1 && state.selected.has(id);
+  const favoriteLabel = item.favorite ? '取消收藏' : '收藏';
+  const pinLabel = item.pinned ? '取消固定' : '固定';
+  const multiItems = hasSelectionAction
+    ? `
+      <button data-action="copy-selection">复制选中组合</button>
+      <button data-action="paste-selection">复制选中组合并粘贴</button>
+      <div class="context-separator"></div>
+    `
+    : '';
+
+  state.contextMenuId = id;
+  state.openMenuId = null;
+  els.contextMenu.innerHTML = `
+    ${multiItems}
+    <button data-action="view">查看</button>
+    <button data-action="copy">复制</button>
+    <button data-action="copy-paste">复制并粘贴</button>
+    <button data-action="favorite">${favoriteLabel}</button>
+    <button data-action="pin">${pinLabel}</button>
+    <div class="context-separator"></div>
+    <button class="danger" data-action="delete">删除</button>
+  `;
+  els.contextMenu.hidden = false;
+  els.contextMenu.style.left = `${x}px`;
+  els.contextMenu.style.top = `${y}px`;
+
+  requestAnimationFrame(() => {
+    const rect = els.contextMenu.getBoundingClientRect();
+    const margin = 10;
+    const left = Math.min(Math.max(margin, x), window.innerWidth - rect.width - margin);
+    const top = Math.min(Math.max(margin, y), window.innerHeight - rect.height - margin);
+    els.contextMenu.style.left = `${left}px`;
+    els.contextMenu.style.top = `${top}px`;
+  });
+}
+
+async function runContextAction(action, id) {
+  if (!id) return;
+  if (action === 'copy-selection' || action === 'paste-selection') {
+    const ids = [...state.selected];
+    state.selected.clear();
+    updateSelectionControls();
+    render();
+    const result = await window.clipAPI.copyGroup(ids, {
+      hideAfterCopy: action === 'paste-selection',
+      pasteAfterCopy: action === 'paste-selection'
+    });
+    if (result) {
+      els.status.textContent = result.kind === 'imageGroup'
+        ? `已复制 ${result.count} 张图片`
+        : action === 'paste-selection'
+          ? `已生成组合并粘贴，${result.count} 条`
+          : `已复制组合，${result.count} 条`;
+      setTimeout(() => (els.status.textContent = '本地保存，不上传'), 2200);
+    }
+    return;
+  }
+  if (action === 'view') openDetail(id);
+  if (action === 'copy') await window.clipAPI.copyItem(id);
+  if (action === 'copy-paste') await window.clipAPI.copyItem(id, { hideAfterCopy: true, pasteAfterCopy: true });
+  if (action === 'favorite') await window.clipAPI.favoriteItem(id);
+  if (action === 'pin') await window.clipAPI.pinItem(id);
+  if (action === 'delete') {
+    await window.clipAPI.deleteItem(id);
+    state.selected.delete(id);
+    els.status.textContent = '已删除';
+    setTimeout(() => (els.status.textContent = '本地保存，不上传'), 1600);
+  }
+  if (action === 'copy') {
+    els.status.textContent = '已复制回系统剪贴板';
+    setTimeout(() => (els.status.textContent = '本地保存，不上传'), 1800);
+  }
+}
+
+async function copySelectedToClipboard() {
+  const ids = state.selected.size ? [...state.selected] : [state.focusedId || visibleItems()[0]?.id].filter(Boolean);
+  if (!ids.length) return;
+  state.selected.clear();
+  updateSelectionControls();
+  render();
+
+  if (ids.length === 1) {
+    await window.clipAPI.copyItem(ids[0], { hideAfterCopy: true, pasteAfterCopy: false });
+    els.status.textContent = '已复制当前项';
+    render();
+    setTimeout(() => (els.status.textContent = '本地保存，不上传'), 1800);
+    return;
+  }
+
+  const result = await window.clipAPI.copyGroup(ids, { hideAfterCopy: true, pasteAfterCopy: false });
+  if (!result) return;
+  els.status.textContent = result.kind === 'imageGroup' ? `已复制 ${result.count} 张图片` : `已复制组合，${result.count} 条`;
+  render();
+  setTimeout(() => (els.status.textContent = '本地保存，不上传'), result.kind === 'imageGroup' ? 3200 : 2200);
+}
+
+function closeDetail() {
+  state.detailId = null;
+  state.imageFitMode = 'fit';
+  state.groupImageIndex = 0;
+  els.detailOverlay.hidden = true;
+  els.detailFit.hidden = true;
+  els.detailBody.innerHTML = '';
+  document.querySelector('.detail-panel')?.classList.remove('image-detail', 'actual-size', 'group-image-detail');
+}
+
+function setImageFitMode(mode) {
+  const item = state.detailId ? findItem(state.detailId) : null;
+  if (!item?.imageUrl) return;
+  state.imageFitMode = mode === 'actual' ? 'actual' : 'fit';
+  document.querySelector('.detail-panel').classList.toggle('actual-size', state.imageFitMode === 'actual');
+  els.detailFit.textContent = state.imageFitMode === 'actual' ? '适应' : '原图';
+}
+
+function toggleImageFitMode() {
+  setImageFitMode(state.imageFitMode === 'fit' ? 'actual' : 'fit');
+}
+
+function moveGroupImage(offset) {
+  const item = state.detailId ? findItem(state.detailId) : null;
+  if (!item?.groupImages?.length) return;
+  const count = item.groupImages.length;
+  state.groupImageIndex = (state.groupImageIndex + offset + count) % count;
+  renderImageGroupDetail();
+}
+
+async function openSettings() {
+  const current = await window.clipAPI.getSettings();
+  els.shortcutOne.value = displayShortcut(current.shortcuts?.[0] || '');
+  els.shortcutTwo.value = displayShortcut(current.shortcuts?.[1] || '');
+  els.launchAtLogin.checked = Boolean(current.launchAtLogin);
+  els.defaultView.value = current.defaultView || 'list';
+  els.settingsHint.textContent = '格式示例：Option+Space、Command+Shift+V、Command+Option+C';
+  els.settingsOverlay.hidden = false;
+}
+
+function closeSettings() {
+  els.settingsOverlay.hidden = true;
+}
+
+function displayShortcut(shortcut) {
+  return String(shortcut || '')
+    .replace(/CommandOrControl/g, 'Command')
+    .replace(/CmdOrCtrl/g, 'Command')
+    .replace(/Cmd/g, 'Command')
+    .replace(/Alt/g, 'Option');
+}
+
+function saveShortcut(shortcut) {
+  return String(shortcut || '').trim().replace(/Option/g, 'Alt');
+}
+
+function normalizeShortcutKey(event) {
+  const aliases = {
+    ' ': 'Space',
+    Spacebar: 'Space',
+    Escape: '',
+    Esc: '',
+    Backspace: '',
+    Delete: '',
+    Meta: '',
+    Control: '',
+    Alt: '',
+    Option: '',
+    Shift: '',
+    ArrowUp: 'Up',
+    ArrowDown: 'Down',
+    ArrowLeft: 'Left',
+    ArrowRight: 'Right',
+    '+': 'Plus',
+    '=': 'Plus',
+    '-': '-',
+    '_': '-',
+    ',': ',',
+    '.': '.',
+    '/': '/',
+    ';': ';',
+    "'": "'",
+    '[': '[',
+    ']': ']',
+    '\\': '\\'
+  };
+  if (Object.prototype.hasOwnProperty.call(aliases, event.key)) return aliases[event.key];
+  if (/^F\d{1,2}$/.test(event.key)) return event.key;
+  if (event.code?.startsWith('Digit')) return event.code.replace('Digit', '');
+  if (event.code?.startsWith('Numpad')) return event.code.replace('Numpad', 'num');
+  if (event.key.length === 1) return event.key.toUpperCase();
+  return event.key;
+}
+
+function shortcutFromEvent(event) {
+  const key = normalizeShortcutKey(event);
+  if (!key) return '';
+  const parts = [];
+  if (event.metaKey) parts.push('Command');
+  if (event.ctrlKey) parts.push('Control');
+  if (event.altKey) parts.push('Option');
+  if (event.shiftKey) parts.push('Shift');
+  parts.push(key);
+  return [...new Set(parts)].join('+');
+}
+
+function bindShortcutRecorder(input) {
+  input.addEventListener('focus', () => {
+    input.dataset.previousValue = input.value;
+    els.settingsHint.textContent = '直接按新的组合键；按 Delete 清空，按 Esc 取消。';
+  });
+
+  input.addEventListener('keydown', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+
+    if (event.key === 'Escape') {
+      input.value = input.dataset.previousValue || input.value;
+      input.blur();
+      els.settingsHint.textContent = '已取消修改';
+      return;
+    }
+
+    if (event.key === 'Backspace' || event.key === 'Delete') {
+      input.value = '';
+      els.settingsHint.textContent = '已清空，可留空不用这个快捷键。';
+      return;
+    }
+
+    const shortcut = shortcutFromEvent(event);
+    if (!shortcut || shortcut.split('+').length < 2) {
+      els.settingsHint.textContent = '请按组合键，例如 Option+Space 或 Command+Shift+V。';
+      return;
+    }
+
+    input.value = shortcut;
+    els.settingsHint.textContent = `已录入：${shortcut}`;
+  });
+
+  input.addEventListener('blur', () => {
+    if (!els.settingsOverlay.hidden) {
+      els.settingsHint.textContent = '格式示例：Option+Space、Command+Shift+V、Command+Option+C';
+    }
+  });
+}
+
+document.querySelectorAll('.filter').forEach((button) => {
+  button.addEventListener('click', () => {
+    setFilter(button.dataset.filter);
+  });
+});
+
+document.querySelectorAll('.view-mode').forEach((button) => {
+  button.addEventListener('click', () => {
+    state.view = button.dataset.view;
+    localStorage.setItem('clipView', state.view);
+    render();
+  });
+});
+
+els.search.addEventListener('input', (event) => {
+  state.query = event.target.value;
+  render();
+});
+
+els.clearSearch.addEventListener('click', () => {
+  els.search.value = '';
+  state.query = '';
+  render();
+});
+
+els.items.addEventListener('click', async (event) => {
+  closeContextMenu();
+  const button = event.target.closest('button');
+  const card = event.target.closest('.clip-card, .clip-row');
+  if (!card) {
+    hideKeyboardFocus();
+    return;
+  }
+  const id = card.dataset.id;
+  state.focusedId = id;
+  hideKeyboardFocus();
+
+  if (!button) {
+    const now = performance.now();
+    const isDoubleClick = event.detail >= 2 || (lastItemClick.id === id && now - lastItemClick.time < 360);
+    lastItemClick = { id, time: now };
+    if (isDoubleClick) {
+      event.preventDefault();
+      event.stopPropagation();
+      openDetail(id);
+      return;
+    }
+    updateSelection(id);
+    return;
+  }
+
+  const action = button.dataset.action;
+  if (action === 'select') {
+    updateSelection(id);
+    return;
+  }
+  if (action === 'menu') {
+    state.openMenuId = state.openMenuId === id ? null : id;
+    render();
+    return;
+  }
+  if (action === 'copy') await window.clipAPI.copyItem(id);
+  if (action === 'view') openDetail(id);
+  if (action === 'favorite') await window.clipAPI.favoriteItem(id);
+  if (action === 'pin') await window.clipAPI.pinItem(id);
+  if (action === 'delete') await window.clipAPI.deleteItem(id);
+  state.openMenuId = null;
+  render();
+});
+
+els.items.addEventListener('contextmenu', (event) => {
+  const card = event.target.closest('.clip-card, .clip-row');
+  if (!card) return;
+  event.preventDefault();
+  openContextMenu(card.dataset.id, event.clientX, event.clientY);
+});
+
+els.items.addEventListener('dragstart', (event) => {
+  const card = event.target.closest('.clip-card, .clip-row');
+  if (!card || (card.dataset.kind !== 'image' && card.dataset.kind !== 'imageGroup')) return;
+  event.preventDefault();
+  event.stopPropagation();
+  const imageIds = state.selected.has(card.dataset.id)
+    ? [...state.selected].filter((id) => {
+      const item = findItem(id);
+      return item?.kind === 'image' || item?.kind === 'imageGroup';
+    })
+    : [card.dataset.id];
+  if (!imageIds.length) return;
+  window.clipAPI.startImageDrag(imageIds);
+});
+
+els.items.addEventListener('dblclick', (event) => {
+  if (event.target.closest('button')) return;
+  const card = event.target.closest('.clip-card, .clip-row');
+  if (!card) return;
+  event.preventDefault();
+  event.stopPropagation();
+  openDetail(card.dataset.id);
+});
+
+document.addEventListener('click', (event) => {
+  if (!event.target.closest('.clip-card, .clip-row') && !event.target.closest('.context-menu')) {
+    hideKeyboardFocus();
+  }
+  if (!els.contextMenu.hidden && !event.target.closest('.context-menu')) closeContextMenu();
+  if (!state.openMenuId) return;
+  if (event.target.closest('.row-actions, .row-menu')) return;
+  state.openMenuId = null;
+  render();
+});
+
+els.contextMenu.addEventListener('pointerdown', (event) => {
+  event.stopPropagation();
+});
+
+els.contextMenu.addEventListener('click', async (event) => {
+  const button = event.target.closest('button');
+  if (!button) return;
+  event.stopPropagation();
+  const id = state.contextMenuId;
+  closeContextMenu();
+  await runContextAction(button.dataset.action, id);
+  render();
+});
+
+els.copyAI.addEventListener('click', async () => {
+  await copySelectedToClipboard();
+});
+
+els.copyOne.addEventListener('click', async () => {
+  const id = [...state.selected][0] || visibleItems()[0]?.id;
+  if (!id) return;
+  await window.clipAPI.copyItem(id);
+  els.status.textContent = '已复制回系统剪贴板';
+  setTimeout(() => (els.status.textContent = '本地保存，不上传'), 1800);
+});
+
+els.pauseBtn.addEventListener('click', async () => {
+  state.paused = !state.paused;
+  await window.clipAPI.pauseCapture(state.paused);
+  render();
+});
+
+els.clearBtn.addEventListener('click', async () => {
+  await window.clipAPI.clearHistory();
+});
+
+els.clearSelection.addEventListener('click', () => {
+  state.selected.clear();
+  render();
+});
+
+els.settingsBtn.addEventListener('click', openSettings);
+
+bindShortcutRecorder(els.shortcutOne);
+bindShortcutRecorder(els.shortcutTwo);
+
+els.settingsClose.addEventListener('click', closeSettings);
+
+els.settingsOverlay.addEventListener('click', (event) => {
+  if (event.target === els.settingsOverlay) closeSettings();
+});
+
+els.settingsSave.addEventListener('click', async () => {
+  const displayShortcuts = [els.shortcutOne.value, els.shortcutTwo.value].map((item) => item.trim()).filter(Boolean);
+  const shortcuts = displayShortcuts.map(saveShortcut);
+  const result = await window.clipAPI.saveSettings({
+    shortcuts,
+    launchAtLogin: els.launchAtLogin.checked,
+    defaultView: els.defaultView.value
+  });
+  if (result.failedShortcuts?.length) {
+    els.settingsHint.textContent = `这些快捷键注册失败：${result.failedShortcuts.map(displayShortcut).join('、')}`;
+    return;
+  }
+  els.shortcutOne.value = displayShortcut(result.settings.shortcuts?.[0] || '');
+  els.shortcutTwo.value = displayShortcut(result.settings.shortcuts?.[1] || '');
+  els.settingsHint.textContent = `已保存：${result.settings.shortcuts.map(displayShortcut).join('、')}`;
+  state.view = result.settings.defaultView || state.view;
+  localStorage.setItem('clipView', state.view);
+  render();
+  setTimeout(closeSettings, 450);
+});
+
+els.detailClose.addEventListener('click', closeDetail);
+
+els.detailOverlay.addEventListener('click', (event) => {
+  if (event.target === els.detailOverlay) closeDetail();
+});
+
+els.detailFit.addEventListener('click', toggleImageFitMode);
+
+els.detailBody.addEventListener('click', (event) => {
+  const groupButton = event.target.closest('[data-group-index], [data-group-action]');
+  if (groupButton) {
+    const item = state.detailId ? findItem(state.detailId) : null;
+    if (!item?.groupImages?.length) return;
+    const index = groupButton.dataset.groupIndex;
+    const action = groupButton.dataset.groupAction;
+    if (index !== undefined) {
+      state.groupImageIndex = Number(index);
+      renderImageGroupDetail();
+    }
+    if (action === 'prev') moveGroupImage(-1);
+    if (action === 'next') moveGroupImage(1);
+    return;
+  }
+  if (!event.target.matches('img')) return;
+  if (event.target.closest('.group-strip')) return;
+  clearTimeout(imageClickTimer);
+  imageClickTimer = setTimeout(toggleImageFitMode, 180);
+});
+
+els.detailBody.addEventListener('dblclick', (event) => {
+  if (!event.target.matches('img')) return;
+  if (event.target.closest('.group-strip')) return;
+  clearTimeout(imageClickTimer);
+  setImageFitMode('actual');
+});
+
+els.detailCopy.addEventListener('click', async () => {
+  if (!state.detailId) return;
+  await window.clipAPI.copyItem(state.detailId);
+  els.status.textContent = '详情内容已复制';
+  setTimeout(() => (els.status.textContent = '本地保存，不上传'), 1800);
+});
+
+els.detailAI.addEventListener('click', async () => {
+  if (!state.detailId) return;
+  const output = await window.clipAPI.copyAI([state.detailId], state.mode);
+  els.status.textContent = `详情已复制为 ${state.mode.toUpperCase()}，${output.length} 字符`;
+  setTimeout(() => (els.status.textContent = '本地保存，不上传'), 2200);
+});
+
+document.addEventListener('keydown', (event) => {
+  const target = event.target;
+  const isTyping = target?.matches?.('input, textarea, select') || target?.isContentEditable;
+  if (!els.detailOverlay.hidden) {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      closeDetail();
+    }
+    if (event.key === 'ArrowLeft') {
+      event.preventDefault();
+      moveGroupImage(-1);
+    }
+    if (event.key === 'ArrowRight') {
+      event.preventDefault();
+      moveGroupImage(1);
+    }
+    return;
+  }
+  if (!els.settingsOverlay.hidden) {
+    if (event.key === 'Escape') closeSettings();
+    return;
+  }
+  if (!isTyping && event.key === 'ArrowLeft') {
+    event.preventDefault();
+    moveFilter(-1);
+    return;
+  }
+  if (!isTyping && event.key === 'ArrowRight') {
+    event.preventDefault();
+    moveFilter(1);
+    return;
+  }
+  if (!isTyping && event.key === 'ArrowUp') {
+    event.preventDefault();
+    moveFocus(-1);
+    return;
+  }
+  if (!isTyping && event.key === 'ArrowDown') {
+    event.preventDefault();
+    moveFocus(1);
+    return;
+  }
+  if (!isTyping && event.key === 'Enter') {
+    event.preventDefault();
+    const id = state.focusedId || visibleItems()[0]?.id;
+    if (id) openDetail(id);
+    return;
+  }
+  if (!isTyping && event.key === ' ') {
+    event.preventDefault();
+    const id = state.focusedId || visibleItems()[0]?.id;
+    if (id) updateSelection(id);
+    return;
+  }
+  const wantsGroupCopy =
+    !isTyping &&
+    event.key.toLowerCase() === 'c' &&
+    (event.metaKey || event.ctrlKey);
+
+  if (wantsGroupCopy) {
+    event.preventDefault();
+    copySelectedToClipboard();
+    return;
+  }
+  if (!isTyping && event.key === 'Escape') {
+    event.preventDefault();
+    closeContextMenu();
+    window.clipAPI.hideWindow();
+  }
+});
+
+window.clipAPI.onHistoryChanged(setItems);
+window.clipAPI.onCapturePaused((paused) => {
+  state.paused = paused;
+  render();
+});
+window.clipAPI.onOpenSettings(openSettings);
+
+window.clipAPI.getSettings().then((settings) => {
+  if (!localStorage.getItem('clipView')) state.view = settings.defaultView || 'list';
+  render();
+});
+window.clipAPI.getHistory().then(setItems);

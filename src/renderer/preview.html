@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Image Preview</title>
+    <link rel="stylesheet" href="./preview.css?v=2" />
+  </head>
+  <body>
+    <main class="preview-shell">
+      <section class="preview-panel">
+        <header class="preview-head">
+          <div>
+            <strong id="previewTitle">图片</strong>
+            <span id="previewMeta">正在加载</span>
+          </div>
+          <div class="preview-actions">
+            <button id="fitBtn">原图</button>
+            <button id="copyBtn">复制</button>
+            <button id="closeBtn" title="关闭">×</button>
+          </div>
+        </header>
+        <div id="imageStage" class="image-stage fit">
+          <img id="previewImage" alt="preview" />
+        </div>
+      </section>
+    </main>
+    <script src="./preview.js"></script>
+  </body>
+</html>

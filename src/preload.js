@@ -1,0 +1,27 @@
+const { contextBridge, ipcRenderer } = require('electron');
+
+contextBridge.exposeInMainWorld('clipAPI', {
+  getHistory: () => ipcRenderer.invoke('history:get'),
+  copyItem: (id, options) => ipcRenderer.invoke('item:copy', id, options),
+  deleteItem: (id) => ipcRenderer.invoke('item:delete', id),
+  favoriteItem: (id) => ipcRenderer.invoke('item:favorite', id),
+  pinItem: (id) => ipcRenderer.invoke('item:pin', id),
+  previewImage: (id) => ipcRenderer.invoke('preview:image', id),
+  startImageDrag: (ids) => ipcRenderer.send('drag:images', ids),
+  copyGroup: (ids, options) => ipcRenderer.invoke('group:copy', ids, options),
+  copyAI: (ids, mode) => ipcRenderer.invoke('ai:copy', ids, mode),
+  hideWindow: () => ipcRenderer.invoke('window:hide'),
+  pauseCapture: (paused) => ipcRenderer.invoke('capture:pause', paused),
+  clearHistory: () => ipcRenderer.invoke('history:clear'),
+  getSettings: () => ipcRenderer.invoke('settings:get'),
+  saveSettings: (settings) => ipcRenderer.invoke('settings:save', settings),
+  onHistoryChanged: (callback) => {
+    ipcRenderer.on('history:changed', (_event, items) => callback(items));
+  },
+  onCapturePaused: (callback) => {
+    ipcRenderer.on('capture:paused', (_event, paused) => callback(paused));
+  },
+  onOpenSettings: (callback) => {
+    ipcRenderer.on('settings:open', () => callback());
+  }
+});

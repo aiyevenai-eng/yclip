@@ -1,0 +1,1041 @@
+const { app, BrowserWindow, clipboard, globalShortcut, ipcMain, Menu, nativeImage, screen, Tray } = require('electron');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { execFile } = require('child_process');
+const { pathToFileURL } = require('url');
+
+const MAX_ITEMS = 300;
+const POLL_MS = 650;
+
+let mainWindow;
+let previewWindow;
+let tray;
+let history = [];
+let pinnedIds = new Set();
+let lastSignature = '';
+let ignoredClipboardSignatures = new Set();
+let ignoredClipboardTexts = new Set();
+let ignoredClipboardFileKeys = new Set();
+let pollTimer;
+let previousAppBundleId = '';
+let blurHideTimer;
+let ignoreClipboardUntil = 0;
+let settings = {
+  shortcuts: ['Alt+Space', 'CommandOrControl+Shift+V', 'Control+Q'],
+  launchAtLogin: false,
+  defaultView: 'list'
+};
+let registeredShortcuts = [];
+
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.exit(0);
+}
+
+function dataPath() {
+  return path.join(app.getPath('userData'), 'clipboard-history.json');
+}
+
+function settingsPath() {
+  return path.join(app.getPath('userData'), 'settings.json');
+}
+
+function assetsDir() {
+  return path.join(app.getPath('userData'), 'clipboard-assets');
+}
+
+function normalizeText(text) {
+  return String(text || '').replace(/\r\n/g, '\n').trim();
+}
+
+function hash(value) {
+  return crypto.createHash('sha256').update(value).digest('hex');
+}
+
+function truncate(value, max = 220) {
+  const text = normalizeText(value);
+  return text.length > max ? `${text.slice(0, max)}...` : text;
+}
+
+function detectKind(text, html, image) {
+  if (image && !image.isEmpty()) return 'image';
+  const value = normalizeText(text);
+  if (!value && html) return 'html';
+  if (/^https?:\/\/\S+$/i.test(value)) return 'link';
+  if (/^\/.+|^~\/.+/.test(value)) return 'path';
+  if (/^\s*[{[]/.test(value)) return 'code';
+  if (/^(const|let|var|function|class|import|export|def|SELECT|CREATE|async|interface|type)\b/m.test(value)) return 'code';
+  return 'text';
+}
+
+function kindLabel(kind) {
+  return {
+    text: '文本',
+    code: '代码',
+    link: '链接',
+    image: '图片',
+    html: 'HTML',
+    path: '路径',
+    group: '组合'
+  }[kind] || kind;
+}
+
+function loadHistory() {
+  try {
+    const raw = fs.readFileSync(dataPath(), 'utf8');
+    const parsed = JSON.parse(raw);
+    history = Array.isArray(parsed.history) ? parsed.history : [];
+    pinnedIds = new Set(Array.isArray(parsed.pinnedIds) ? parsed.pinnedIds : []);
+    migrateImageDataToFiles();
+    removeMalformedImageTextGroups();
+  } catch {
+    history = [];
+    pinnedIds = new Set();
+  }
+}
+
+function saveHistory() {
+  fs.mkdirSync(app.getPath('userData'), { recursive: true });
+  fs.writeFileSync(dataPath(), JSON.stringify({ history, pinnedIds: [...pinnedIds] }, null, 2));
+}
+
+function dataUrlToBuffer(dataUrl) {
+  const match = /^data:image\/\w+;base64,(.+)$/.exec(dataUrl || '');
+  return match ? Buffer.from(match[1], 'base64') : null;
+}
+
+function writeImageAssets(signature, image) {
+  fs.mkdirSync(assetsDir(), { recursive: true });
+  const imagePath = path.join(assetsDir(), `${signature}.png`);
+  const thumbnailPath = path.join(assetsDir(), `${signature}-thumb.png`);
+  fs.writeFileSync(imagePath, image.toPNG());
+  fs.writeFileSync(thumbnailPath, image.resize({ width: Math.min(420, image.getSize().width) }).toPNG());
+  return { imagePath, thumbnailPath };
+}
+
+function migrateImageDataToFiles() {
+  let changed = false;
+  history = history.map((item) => {
+    if (!item.imageData || item.imagePath) return item;
+    const imageBuffer = dataUrlToBuffer(item.imageData);
+    if (!imageBuffer) return item;
+    fs.mkdirSync(assetsDir(), { recursive: true });
+    const key = item.signature || hash(item.imageData);
+    const imagePath = path.join(assetsDir(), `${key}.png`);
+    const thumbnailPath = path.join(assetsDir(), `${key}-thumb.png`);
+    fs.writeFileSync(imagePath, imageBuffer);
+    const thumbBuffer = dataUrlToBuffer(item.thumbnailData) || imageBuffer;
+    fs.writeFileSync(thumbnailPath, thumbBuffer);
+    changed = true;
+    const { imageData, thumbnailData, ...rest } = item;
+    return { ...rest, imagePath, thumbnailPath };
+  });
+  if (changed) saveHistory();
+}
+
+function removeMalformedImageTextGroups() {
+  const before = history.length;
+  history = history.filter((item) => {
+    if (item.kind !== 'group' || item.source !== 'group') return true;
+    const text = normalizeText(item.groupText || item.text || '');
+    const hasOnlyImagePlaceholders = /^\d+\.\n\[(?:图片|Image)(?:[\s\d,图片]*)?\]/.test(text);
+    const hasImageEntries = (item.groupItems || []).some((entry) => entry.kind === 'image' || entry.kind === 'imageGroup');
+    return !(hasOnlyImagePlaceholders && hasImageEntries);
+  });
+  if (history.length !== before) saveHistory();
+}
+
+function fileUrl(filePath) {
+  return filePath ? pathToFileURL(filePath).toString() : '';
+}
+
+function appleScriptString(value) {
+  return `"${String(value || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+}
+
+function escapePlistString(value) {
+  return String(value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function buildFilePathsPlist(filePaths) {
+  const items = filePaths.map((file) => `\t<string>${escapePlistString(file)}</string>`).join('\n');
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<array>
+${items}
+</array>
+</plist>`;
+}
+
+function fileListKey(files) {
+  return uniqueExistingImageFiles(files).join('\n');
+}
+
+function unescapePlistString(value) {
+  return String(value || '')
+    .replace(/&apos;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/&gt;/g, '>')
+    .replace(/&lt;/g, '<')
+    .replace(/&amp;/g, '&');
+}
+
+function readClipboardFileList() {
+  try {
+    const buffer = clipboard.readBuffer('NSFilenamesPboardType');
+    const xml = buffer?.length ? buffer.toString('utf8') : '';
+    const files = [...xml.matchAll(/<string>([\s\S]*?)<\/string>/g)]
+      .map((match) => unescapePlistString(match[1]))
+      .filter(Boolean);
+    return files.length ? files : [];
+  } catch {
+    return [];
+  }
+}
+
+function isIgnoredFileClipboard() {
+  const files = readClipboardFileList();
+  if (!files.length) return false;
+  const key = fileListKey(files);
+  return Boolean(key && ignoredClipboardFileKeys.has(key));
+}
+
+function loadSettings() {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(settingsPath(), 'utf8'));
+    settings = {
+      shortcuts: Array.isArray(parsed.shortcuts) && parsed.shortcuts.length ? parsed.shortcuts : settings.shortcuts,
+      launchAtLogin: Boolean(parsed.launchAtLogin),
+      defaultView: parsed.defaultView === 'gallery' ? 'gallery' : 'list'
+    };
+  } catch {
+    settings = {
+      shortcuts: ['Alt+Space', 'CommandOrControl+Shift+V', 'Control+Q'],
+      launchAtLogin: false,
+      defaultView: 'list'
+    };
+  }
+}
+
+function saveSettings() {
+  fs.mkdirSync(app.getPath('userData'), { recursive: true });
+  fs.writeFileSync(settingsPath(), JSON.stringify(settings, null, 2));
+}
+
+function applyLaunchAtLogin() {
+  app.setLoginItemSettings({
+    openAtLogin: settings.launchAtLogin,
+    openAsHidden: true
+  });
+}
+
+function registerConfiguredShortcuts(shortcuts = settings.shortcuts) {
+  registeredShortcuts.forEach((shortcut) => globalShortcut.unregister(shortcut));
+  registeredShortcuts = [];
+
+  const failed = [];
+  const uniqueShortcuts = [...new Set(shortcuts.map((item) => String(item || '').trim()).filter(Boolean))];
+  uniqueShortcuts.forEach((shortcut) => {
+    const ok = globalShortcut.register(shortcut, toggleWindow);
+    if (ok) registeredShortcuts.push(shortcut);
+    else failed.push(shortcut);
+  });
+  return failed;
+}
+
+function runAppleScript(script) {
+  return new Promise((resolve) => {
+    execFile('osascript', ['-e', script], { timeout: 2500 }, (error, stdout) => {
+      resolve(error ? '' : String(stdout || '').trim());
+    });
+  });
+}
+
+function runSwiftFileClipboard(files) {
+  return new Promise((resolve) => {
+    const helperPath = path.join(__dirname, 'helpers', 'multi-file-clipboard.swift');
+    const helperBinaryPath = path.join(__dirname, 'helpers', 'multi-file-clipboard');
+    const command = fs.existsSync(helperBinaryPath) ? helperBinaryPath : '/usr/bin/swift';
+    const args = fs.existsSync(helperBinaryPath) ? files : [helperPath, ...files];
+    execFile(command, args, { timeout: 5000 }, (error) => {
+      resolve(!error);
+    });
+  });
+}
+
+async function rememberFrontmostApp() {
+  const bundleId = await runAppleScript('tell application "System Events" to get bundle identifier of first application process whose frontmost is true');
+  if (bundleId) previousAppBundleId = bundleId;
+}
+
+function pasteIntoPreviousApp() {
+  const escapedBundleId = String(previousAppBundleId || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  const activateLine = escapedBundleId ? `tell application id "${escapedBundleId}" to activate\n` : '';
+  setTimeout(() => {
+    runAppleScript(`${activateLine}delay 0.12\ntell application "System Events" to keystroke "v" using command down`);
+  }, 140);
+}
+
+function centerMainWindowOnActiveDisplay() {
+  if (!mainWindow) return;
+  const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+  const area = display.workArea;
+  const bounds = mainWindow.getBounds();
+  mainWindow.setBounds({
+    x: Math.round(area.x + (area.width - bounds.width) / 2),
+    y: Math.round(area.y + (area.height - bounds.height) / 2),
+    width: bounds.width,
+    height: bounds.height
+  });
+}
+
+function prepareMainWindowForOverlay() {
+  if (!mainWindow) return;
+  mainWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  mainWindow.setAlwaysOnTop(true, 'screen-saver');
+  centerMainWindowOnActiveDisplay();
+}
+
+function hideMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  mainWindow.hide();
+}
+
+function showMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  rememberFrontmostApp().finally(() => {
+    prepareMainWindowForOverlay();
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+    broadcast();
+  });
+}
+
+function quitApp() {
+  app.isQuitting = true;
+  app.quit();
+}
+
+function createApplicationMenu() {
+  Menu.setApplicationMenu(
+    Menu.buildFromTemplate([
+      {
+        label: app.name,
+        submenu: [
+          { label: 'Quit AI Clipboard', accelerator: 'Command+Q', click: quitApp }
+        ]
+      },
+      {
+        label: 'Edit',
+        submenu: [
+          { role: 'copy' },
+          { role: 'paste' },
+          { role: 'selectAll' }
+        ]
+      }
+    ])
+  );
+}
+
+function ignoreNextClipboardText(text, signature) {
+  const normalized = normalizeText(text);
+  if (signature) ignoredClipboardSignatures.add(signature);
+  if (normalized) ignoredClipboardTexts.add(normalized);
+  setTimeout(() => {
+    if (signature) ignoredClipboardSignatures.delete(signature);
+    if (normalized) ignoredClipboardTexts.delete(normalized);
+  }, 5000);
+}
+
+function readClipboardItem() {
+  if (Date.now() < ignoreClipboardUntil) return null;
+  if (isIgnoredFileClipboard()) return null;
+
+  const text = normalizeText(clipboard.readText());
+  const html = clipboard.readHTML();
+  const image = clipboard.readImage();
+  const hasImage = image && !image.isEmpty();
+
+  if (!text && !html && !hasImage) return null;
+
+  const imageSize = hasImage ? image.getSize() : null;
+  const signature = hash([text, html, hasImage ? image.toDataURL() : ''].join('\n--clip--\n'));
+  const imageAssets = hasImage ? writeImageAssets(signature, image) : {};
+  const kind = detectKind(text, html, image);
+
+  return {
+    id: `${Date.now()}-${signature.slice(0, 8)}`,
+    signature,
+    kind,
+    title: text ? truncate(text, 80) : hasImage ? 'Image from clipboard' : 'HTML fragment',
+    text,
+    html: html || '',
+    imagePath: imageAssets.imagePath || '',
+    thumbnailPath: imageAssets.thumbnailPath || '',
+    imageSize,
+    createdAt: new Date().toISOString(),
+    usedAt: new Date().toISOString(),
+    source: 'clipboard',
+    tags: inferTags(text, kind),
+    favorite: false
+  };
+}
+
+function currentClipboardSignature() {
+  const text = normalizeText(clipboard.readText());
+  const html = clipboard.readHTML();
+  const image = clipboard.readImage();
+  const hasImage = image && !image.isEmpty();
+  if (!text && !html && !hasImage) return '';
+  return hash([text, html, hasImage ? image.toDataURL() : ''].join('\n--clip--\n'));
+}
+
+function inferTags(text, kind) {
+  const tags = new Set([kind]);
+  const value = normalizeText(text).toLowerCase();
+  if (value.includes('todo') || value.includes('fixme')) tags.add('task');
+  if (value.includes('http')) tags.add('url');
+  if (value.includes('error') || value.includes('exception')) tags.add('debug');
+  if (value.length > 800) tags.add('long');
+  return [...tags].slice(0, 4);
+}
+
+function addItem(item) {
+  if (!item || item.signature === lastSignature) return;
+  const normalizedItemText = normalizeText(item.text || item.html || '');
+  if (normalizedItemText && ignoredClipboardTexts.has(normalizedItemText)) {
+    ignoredClipboardTexts.delete(normalizedItemText);
+    ignoredClipboardSignatures.delete(item.signature);
+    lastSignature = item.signature;
+    return;
+  }
+  if (ignoredClipboardSignatures.has(item.signature)) {
+    ignoredClipboardSignatures.delete(item.signature);
+    lastSignature = item.signature;
+    return;
+  }
+  lastSignature = item.signature;
+
+  const existingIndex = history.findIndex((entry) => entry.signature === item.signature);
+  if (existingIndex >= 0) {
+    history[existingIndex].usedAt = new Date().toISOString();
+    history = [history[existingIndex], ...history.filter((_, index) => index !== existingIndex)];
+  } else {
+    history = [item, ...history].slice(0, MAX_ITEMS);
+  }
+
+  saveHistory();
+  broadcast();
+}
+
+function pollClipboard() {
+  addItem(readClipboardItem());
+}
+
+function broadcast() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  mainWindow.webContents.send('history:changed', serializeHistory());
+}
+
+function serializeHistory() {
+  return history.map((item) => ({
+    id: item.id,
+    signature: item.signature,
+    kind: item.kind,
+    title: item.title,
+    text: item.text,
+    html: item.html,
+    groupText: item.groupText,
+    groupCount: item.groupItems?.length || 0,
+    groupImages: (item.groupItems || [])
+      .filter((entry) => entry.imagePath)
+      .map((entry) => ({
+        imageUrl: fileUrl(entry.imagePath),
+        thumbnailUrl: fileUrl(entry.thumbnailPath || entry.imagePath),
+        imageSize: entry.imageSize
+      })),
+    imageUrl: fileUrl(item.imagePath),
+    thumbnailUrl: fileUrl(item.thumbnailPath || item.imagePath),
+    imageSize: item.imageSize,
+    createdAt: item.createdAt,
+    usedAt: item.usedAt,
+    source: item.source,
+    tags: item.tags,
+    favorite: item.favorite,
+    pinned: pinnedIds.has(item.id)
+  }));
+}
+
+function formatGroupText(items) {
+  return items
+    .map((item, index) => {
+      const body = normalizeText(item.groupText || item.text || item.html || (item.imagePath ? '[图片]' : ''));
+      return `${index + 1}.\n${body || '[空内容]'}`;
+    })
+    .join('\n\n');
+}
+
+function imageGroupText(items) {
+  return `[${items.map((_, index) => `图片 ${index + 1}`).join(', ')}]`;
+}
+
+function imagePathsFromItems(items) {
+  return items.flatMap((item) => {
+    if (item.imagePath) return [item.imagePath];
+    if (item.kind === 'imageGroup') {
+      return (item.groupItems || []).map((entry) => entry.imagePath).filter(Boolean);
+    }
+    return [];
+  });
+}
+
+function uniqueExistingImageFiles(files) {
+  const seen = new Set();
+  return files.filter((file) => {
+    if (!file || !fs.existsSync(file) || seen.has(file)) return false;
+    seen.add(file);
+    return true;
+  });
+}
+
+function uniqueImageItemsFromSelection(items) {
+  const seen = new Set();
+  const imageEntries = [];
+
+  items.forEach((item) => {
+    const entries = item?.imagePath
+      ? [item]
+      : item?.kind === 'imageGroup'
+        ? item.groupItems || []
+        : [];
+
+    entries.forEach((entry) => {
+      if (!entry?.imagePath || !fs.existsSync(entry.imagePath) || seen.has(entry.imagePath)) return;
+      seen.add(entry.imagePath);
+      imageEntries.push({
+        id: entry.id || `${item.id}-${imageEntries.length}`,
+        kind: 'image',
+        title: entry.title || 'Image from clipboard',
+        createdAt: entry.createdAt || item.createdAt,
+        imagePath: entry.imagePath,
+        thumbnailPath: entry.thumbnailPath || entry.imagePath,
+        imageSize: entry.imageSize || null,
+        signature: entry.signature || ''
+      });
+    });
+  });
+
+  return imageEntries;
+}
+
+function isImageLikeSelection(items) {
+  return items.length > 0 && items.every((item) => {
+    if (item?.imagePath) return true;
+    if (item?.kind === 'imageGroup') return imagePathsFromItems([item]).length > 0;
+    return false;
+  });
+}
+
+function ignoreNextClipboardImages(files) {
+  const signatures = uniqueExistingImageFiles(files)
+    .map((file) => nativeImage.createFromPath(file))
+    .filter((image) => image && !image.isEmpty())
+    .map((image) => hash(['', '', image.toDataURL()].join('\n--clip--\n')));
+  signatures.forEach((signature) => ignoredClipboardSignatures.add(signature));
+  setTimeout(() => {
+    signatures.forEach((signature) => ignoredClipboardSignatures.delete(signature));
+  }, 5000);
+}
+
+async function writeImageFilesToClipboard(files) {
+  const existingFiles = uniqueExistingImageFiles(files);
+  if (!existingFiles.length) return false;
+  ignoreClipboardUntil = Date.now() + 2500;
+  ignoreNextClipboardImages(existingFiles);
+  const key = fileListKey(existingFiles);
+  if (key) ignoredClipboardFileKeys.add(key);
+
+  if (existingFiles.length === 1) {
+    const image = nativeImage.createFromPath(existingFiles[0]);
+    if (!image.isEmpty()) {
+      clipboard.write({ image });
+      return 1;
+    }
+  }
+
+  if (await runSwiftFileClipboard(existingFiles)) {
+    return existingFiles.length;
+  }
+
+  const plist = buildFilePathsPlist(existingFiles);
+  clipboard.writeBuffer('NSFilenamesPboardType', Buffer.from(plist, 'utf8'));
+  return existingFiles.length;
+}
+
+async function createImageGroupCopy(selectedItems, options = {}) {
+  const hideAfterCopy = Boolean(options.hideAfterCopy);
+  const pasteAfterCopy = Boolean(options.pasteAfterCopy);
+  const uniqueItems = uniqueImageItemsFromSelection(selectedItems);
+  const files = uniqueItems.map((item) => item.imagePath);
+  if (!files.length) return null;
+
+  const groupText = imageGroupText(uniqueItems);
+  const signature = hash(['image-group', ...files].join('\n--clip--\n'));
+  const existing = history.find((item) => item.signature === signature && item.kind === 'imageGroup');
+  const now = new Date().toISOString();
+
+  if (existing) {
+    existing.title = `组合图片 · ${uniqueItems.length} 张`;
+    existing.text = groupText;
+    existing.groupText = groupText;
+    existing.groupItems = uniqueItems.map((item) => ({
+      id: item.id,
+      kind: item.kind,
+      title: item.title,
+      createdAt: item.createdAt,
+      imagePath: item.imagePath,
+      thumbnailPath: item.thumbnailPath,
+      imageSize: item.imageSize
+    }));
+    existing.createdAt = now;
+    existing.usedAt = now;
+    history = [existing, ...history.filter((item) => item.id !== existing.id)];
+  } else {
+    history = [
+      {
+        id: `${Date.now()}-${signature.slice(0, 8)}`,
+        signature,
+        kind: 'imageGroup',
+        title: `组合图片 · ${uniqueItems.length} 张`,
+        text: groupText,
+        html: '',
+        groupText,
+        groupItems: uniqueItems.map((item) => ({
+          id: item.id,
+          kind: item.kind,
+          title: item.title,
+          createdAt: item.createdAt,
+          imagePath: item.imagePath,
+          thumbnailPath: item.thumbnailPath,
+          imageSize: item.imageSize
+        })),
+        imagePath: '',
+        thumbnailPath: '',
+        imageSize: null,
+        createdAt: now,
+        usedAt: now,
+        source: 'image-group',
+        tags: ['image', 'group'],
+        favorite: false
+      },
+      ...history
+    ].slice(0, MAX_ITEMS);
+  }
+
+  lastSignature = signature;
+  saveHistory();
+  broadcast();
+  if (hideAfterCopy) hideMainWindow();
+  const copyTask = writeImageFilesToClipboard(files);
+  if (pasteAfterCopy) {
+    await copyTask;
+    pasteIntoPreviousApp();
+  } else {
+    copyTask.catch(() => {});
+  }
+  return { copied: true, count: uniqueItems.length, textLength: groupText.length, kind: 'imageGroup' };
+}
+
+async function createGroupCopy(ids, options = {}) {
+  const hideAfterCopy = Boolean(options.hideAfterCopy);
+  const pasteAfterCopy = Boolean(options.pasteAfterCopy);
+  const idSet = new Set(ids);
+  const selectedItems = history.filter((item) => idSet.has(item.id));
+  if (!selectedItems.length) return null;
+  if (selectedItems.length > 1 && isImageLikeSelection(selectedItems)) {
+    return createImageGroupCopy(selectedItems, options);
+  }
+
+  const groupText = formatGroupText(selectedItems);
+  const signature = hash([groupText, '', ''].join('\n--clip--\n'));
+  const existing = history.find((item) => item.signature === signature && item.kind === 'group');
+
+  if (existing) {
+    existing.usedAt = new Date().toISOString();
+    history = [existing, ...history.filter((item) => item.id !== existing.id)];
+  } else {
+    history = [
+      {
+        id: `${Date.now()}-${signature.slice(0, 8)}`,
+        signature,
+        kind: 'group',
+        title: `组合 · ${selectedItems.length} 条`,
+        text: groupText,
+        html: '',
+        groupText,
+        groupItems: selectedItems.map((item) => ({
+          id: item.id,
+          kind: item.kind,
+          title: item.title,
+          createdAt: item.createdAt
+        })),
+        imagePath: '',
+        thumbnailPath: '',
+        imageSize: null,
+        createdAt: new Date().toISOString(),
+        usedAt: new Date().toISOString(),
+        source: 'group',
+        tags: ['group'],
+        favorite: false
+      },
+      ...history
+    ].slice(0, MAX_ITEMS);
+  }
+
+  lastSignature = signature;
+  saveHistory();
+  broadcast();
+  if (hideAfterCopy) hideMainWindow();
+  ignoreNextClipboardText(groupText, signature);
+  clipboard.write({ text: groupText });
+  if (pasteAfterCopy) pasteIntoPreviousApp();
+  return { copied: true, count: selectedItems.length, textLength: groupText.length };
+}
+
+function createWindow() {
+  mainWindow = new BrowserWindow({
+    width: 1120,
+    height: 760,
+    minWidth: 900,
+    minHeight: 620,
+    title: 'AI Clipboard',
+    transparent: true,
+    backgroundColor: '#00000000',
+    frame: false,
+    hasShadow: false,
+    show: false,
+    skipTaskbar: true,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false
+    }
+  });
+
+  mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+  mainWindow.webContents.on('before-input-event', (event, input) => {
+    if (input.meta && input.key?.toLowerCase() === 'q') {
+      event.preventDefault();
+      quitApp();
+    }
+  });
+  mainWindow.once('ready-to-show', () => {
+    prepareMainWindowForOverlay();
+    mainWindow.show();
+  });
+  mainWindow.on('blur', () => {
+    clearTimeout(blurHideTimer);
+    blurHideTimer = setTimeout(() => {
+      if (previewWindow && !previewWindow.isDestroyed()) return;
+      hideMainWindow();
+    }, 120);
+  });
+  mainWindow.on('close', (event) => {
+    if (!app.isQuitting) {
+      event.preventDefault();
+      hideMainWindow();
+    }
+  });
+}
+
+function createPreviewWindow(item) {
+  if (!item?.imagePath) return false;
+  const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+  const area = display.workArea;
+  const { width, height } = area;
+  const imageWidth = Math.max(1, Number(item.imageSize?.width) || 1200);
+  const imageHeight = Math.max(1, Number(item.imageSize?.height) || 900);
+  const headerHeight = 68;
+  const borderRoom = 2;
+  const maxImageWidth = Math.round(width * 0.9) - borderRoom;
+  const maxImageHeight = Math.round(height * 0.9) - headerHeight - borderRoom;
+  const scale = Math.min(1, maxImageWidth / imageWidth, maxImageHeight / imageHeight);
+  const previewWidth = Math.max(260, Math.round(imageWidth * scale + borderRoom));
+  const previewHeight = Math.max(220, Math.round(imageHeight * scale + headerHeight + borderRoom));
+  const previewX = Math.round(area.x + (area.width - previewWidth) / 2);
+  const previewY = Math.round(area.y + (area.height - previewHeight) / 2);
+
+  if (previewWindow && !previewWindow.isDestroyed()) {
+    previewWindow.close();
+  }
+
+  if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()) {
+    mainWindow.setAlwaysOnTop(false);
+  }
+
+  const nextPreviewWindow = new BrowserWindow({
+    x: previewX,
+    y: previewY,
+    width: previewWidth,
+    height: previewHeight,
+    minWidth: 260,
+    minHeight: 220,
+    title: 'Image Preview',
+    transparent: true,
+    backgroundColor: '#00000000',
+    frame: false,
+    hasShadow: false,
+    show: false,
+    alwaysOnTop: true,
+    webPreferences: {
+      preload: path.join(__dirname, 'preview-preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false
+    }
+  });
+  previewWindow = nextPreviewWindow;
+  previewWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  previewWindow.setAlwaysOnTop(true, 'screen-saver');
+
+  nextPreviewWindow.loadFile(path.join(__dirname, 'renderer', 'preview.html'));
+  nextPreviewWindow.once('ready-to-show', () => {
+    if (nextPreviewWindow.isDestroyed()) return;
+    nextPreviewWindow.show();
+    nextPreviewWindow.focus();
+    nextPreviewWindow.webContents.send('preview:item', {
+      id: item.id,
+      title: item.title || '图片',
+      kind: item.kind,
+      imageUrl: fileUrl(item.imagePath),
+      imageSize: item.imageSize,
+      createdAt: item.createdAt
+    });
+  });
+  nextPreviewWindow.on('closed', () => {
+    if (previewWindow === nextPreviewWindow) previewWindow = null;
+    if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()) {
+      prepareMainWindowForOverlay();
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  });
+  return true;
+}
+
+function createTray() {
+  const icon = nativeImage.createFromDataURL(
+    'data:image/svg+xml;utf8,' +
+      encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#ff8a3d"/><path d="M10 8h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2Z" fill="white" opacity=".92"/><path d="M12 7h8v4h-8z" fill="#4f46e5"/><path d="M12 16h8M12 20h5" stroke="#4f46e5" stroke-width="2" stroke-linecap="round"/></svg>`)
+  );
+  tray = new Tray(icon.resize({ width: 18, height: 18 }));
+  tray.setToolTip('AI Clipboard');
+  tray.setContextMenu(
+    Menu.buildFromTemplate([
+      { label: 'Show AI Clipboard', click: toggleWindow },
+      { label: 'Settings', click: () => mainWindow?.webContents.send('settings:open') },
+      { label: 'Pause Capture', type: 'checkbox', click: (item) => setCapturePaused(item.checked) },
+      { type: 'separator' },
+      { label: 'Quit', accelerator: 'Command+Q', click: quitApp }
+    ])
+  );
+  tray.on('click', toggleWindow);
+}
+
+function toggleWindow() {
+  if (!mainWindow) return;
+  if (mainWindow.isVisible()) {
+    hideMainWindow();
+  } else {
+    showMainWindow();
+  }
+}
+
+function setCapturePaused(paused) {
+  if (paused) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  } else if (!pollTimer) {
+    pollTimer = setInterval(pollClipboard, POLL_MS);
+  }
+  if (mainWindow) mainWindow.webContents.send('capture:paused', paused);
+}
+
+function formatForAI(items, mode) {
+  const selected = items.length ? history.filter((item) => items.includes(item.id)) : history.slice(0, 1);
+  if (mode === 'json') {
+    return JSON.stringify(
+      selected.map((item) => ({
+        type: item.kind,
+        title: item.title,
+        content: item.text || item.html || '[image]',
+        tags: item.tags,
+        captured_at: item.createdAt
+      })),
+      null,
+      2
+    );
+  }
+
+  return selected
+    .map((item, index) => {
+      const content = item.text || item.html || '[Image content captured in clipboard history]';
+      return `## Clipboard ${index + 1}: ${item.title}\n\n- Type: ${item.kind}\n- Tags: ${item.tags.join(', ') || 'none'}\n- Captured: ${item.createdAt}\n\n\`\`\`\n${content}\n\`\`\``;
+    })
+    .join('\n\n---\n\n');
+}
+
+app.whenReady().then(() => {
+  loadHistory();
+  loadSettings();
+  applyLaunchAtLogin();
+  createApplicationMenu();
+  createWindow();
+  createTray();
+  lastSignature = currentClipboardSignature() || lastSignature;
+  pollClipboard();
+  pollTimer = setInterval(pollClipboard, POLL_MS);
+
+  registerConfiguredShortcuts();
+
+  ipcMain.handle('history:get', () => serializeHistory());
+  ipcMain.handle('window:hide', () => {
+    hideMainWindow();
+    return true;
+  });
+  ipcMain.handle('settings:get', () => settings);
+  ipcMain.handle('settings:save', (_event, nextSettings) => {
+    const shortcuts = Array.isArray(nextSettings?.shortcuts)
+      ? nextSettings.shortcuts.map((item) => String(item || '').trim()).filter(Boolean)
+      : settings.shortcuts;
+    const nextSavedSettings = {
+      shortcuts: shortcuts.length ? shortcuts : ['Alt+Space'],
+      launchAtLogin: Boolean(nextSettings?.launchAtLogin),
+      defaultView: nextSettings?.defaultView === 'gallery' ? 'gallery' : 'list'
+    };
+
+    const previousSettings = settings;
+    const failedShortcuts = registerConfiguredShortcuts(nextSavedSettings.shortcuts);
+    if (failedShortcuts.length) {
+      registerConfiguredShortcuts(previousSettings.shortcuts);
+      return { settings: previousSettings, failedShortcuts };
+    }
+
+    settings = nextSavedSettings;
+    saveSettings();
+    applyLaunchAtLogin();
+    return { settings, failedShortcuts };
+  });
+  ipcMain.handle('item:copy', async (_event, id, options = {}) => {
+    const item = history.find((entry) => entry.id === id);
+    if (!item) return false;
+    if (options.hideAfterCopy) hideMainWindow();
+    if (item.kind === 'imageGroup') {
+      await writeImageFilesToClipboard(imagePathsFromItems([item]));
+    } else if (item.kind === 'group') {
+      const text = item.groupText || item.text || '';
+      ignoreNextClipboardText(text, hash([normalizeText(text), '', ''].join('\n--clip--\n')));
+      clipboard.write({ text });
+    } else if (item.imagePath) {
+      const image = nativeImage.createFromPath(item.imagePath);
+      ignoredClipboardSignatures.add(hash(['', '', image.toDataURL()].join('\n--clip--\n')));
+      clipboard.write({ image });
+    } else {
+      const text = item.text || item.html || '';
+      ignoreNextClipboardText(text, hash([normalizeText(text), item.html || '', ''].join('\n--clip--\n')));
+      clipboard.writeText(text);
+    }
+    item.usedAt = new Date().toISOString();
+    history = [item, ...history.filter((entry) => entry.id !== item.id)].slice(0, MAX_ITEMS);
+    saveHistory();
+    broadcast();
+    if (options.pasteAfterCopy) pasteIntoPreviousApp();
+    return true;
+  });
+  ipcMain.handle('group:copy', (_event, ids, options = {}) => createGroupCopy(ids, options));
+  ipcMain.handle('preview:image', (_event, id) => {
+    const item = history.find((entry) => entry.id === id);
+    return createPreviewWindow(item);
+  });
+  ipcMain.handle('preview:copy', (_event, id) => {
+    const item = history.find((entry) => entry.id === id);
+    if (!item?.imagePath) return false;
+    clipboard.write({ image: nativeImage.createFromPath(item.imagePath) });
+    return true;
+  });
+  ipcMain.on('drag:images', (event, ids) => {
+    const idSet = new Set(Array.isArray(ids) ? ids : [ids]);
+    const imageItems = history.filter((item) => idSet.has(item.id));
+    const files = imagePathsFromItems(imageItems).filter((file) => fs.existsSync(file));
+    if (!files.length) return;
+    const iconSource = imageItems.find((item) => item.thumbnailPath || item.imagePath);
+    const iconPath = iconSource?.thumbnailPath || iconSource?.imagePath || files[0];
+    event.sender.startDrag({
+      file: files[0],
+      files,
+      icon: fs.existsSync(iconPath) ? iconPath : files[0]
+    });
+  });
+  ipcMain.handle('preview:close', () => {
+    if (previewWindow && !previewWindow.isDestroyed()) previewWindow.close();
+    return true;
+  });
+  ipcMain.handle('item:delete', (_event, id) => {
+    history = history.filter((entry) => entry.id !== id);
+    pinnedIds.delete(id);
+    saveHistory();
+    broadcast();
+    return true;
+  });
+  ipcMain.handle('item:favorite', (_event, id) => {
+    const item = history.find((entry) => entry.id === id);
+    if (!item) return false;
+    item.favorite = !item.favorite;
+    saveHistory();
+    broadcast();
+    return item.favorite;
+  });
+  ipcMain.handle('item:pin', (_event, id) => {
+    if (pinnedIds.has(id)) pinnedIds.delete(id);
+    else pinnedIds.add(id);
+    saveHistory();
+    broadcast();
+    return pinnedIds.has(id);
+  });
+  ipcMain.handle('ai:copy', (_event, ids, mode = 'markdown') => {
+    const output = formatForAI(ids, mode);
+    clipboard.writeText(output);
+    return output;
+  });
+  ipcMain.handle('capture:pause', (_event, paused) => {
+    setCapturePaused(Boolean(paused));
+    return Boolean(paused);
+  });
+  ipcMain.handle('history:clear', () => {
+    history = history.filter((item) => pinnedIds.has(item.id));
+    saveHistory();
+    broadcast();
+    return true;
+  });
+});
+
+app.on('second-instance', () => {
+  showMainWindow();
+});
+
+app.on('window-all-closed', (event) => {
+  if (!app.isQuitting) event.preventDefault();
+});
+
+app.on('before-quit', () => {
+  app.isQuitting = true;
+  globalShortcut.unregisterAll();
+  clearInterval(pollTimer);
+});
