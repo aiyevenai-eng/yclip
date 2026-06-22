@@ -16,10 +16,11 @@ const state = {
 };
 
 let imageClickTimer;
-let lastItemClick = {
-  id: '',
-  time: 0
-};
+let imageWarmupToken = 0;
+let middlePan = null;
+let middlePanFrame = 0;
+let scrollIdleTimer = 0;
+let clickSelectionSnapshot = null;
 
 const filterOrder = ['all', 'text', 'code', 'link', 'image', 'favorite'];
 
@@ -37,7 +38,7 @@ const els = {
   copyOne: document.querySelector('#copyOne'),
   contextMenu: document.querySelector('#contextMenu'),
   pauseBtn: document.querySelector('#pauseBtn'),
-  clearBtn: document.querySelector('#clearBtn'),
+  trashBtn: document.querySelector('#trashBtn'),
   settingsBtn: document.querySelector('#settingsBtn'),
   detailOverlay: document.querySelector('#detailOverlay'),
   detailKind: document.querySelector('#detailKind'),
@@ -183,6 +184,44 @@ function render() {
     .join('');
 }
 
+function collectThumbnailUrls(items) {
+  const urls = [];
+  items.forEach((item) => {
+    if (item.thumbnailUrl || item.imageUrl) urls.push(item.thumbnailUrl || item.imageUrl);
+    (item.groupImages || []).forEach((image) => {
+      if (image.thumbnailUrl || image.imageUrl) urls.push(image.thumbnailUrl || image.imageUrl);
+    });
+  });
+  return [...new Set(urls)];
+}
+
+function warmupThumbnailCache(items) {
+  const token = ++imageWarmupToken;
+  const urls = collectThumbnailUrls(items);
+  let index = 0;
+  const loadNext = (deadline) => {
+    while ((deadline ? deadline.timeRemaining() > 2 : true) && token === imageWarmupToken && index < urls.length) {
+      const img = new Image();
+      img.decoding = 'async';
+      img.src = urls[index];
+      index += 1;
+      if (deadline) break;
+    }
+    if (token === imageWarmupToken && index < urls.length) {
+      if (typeof requestIdleCallback !== 'undefined') {
+        requestIdleCallback(loadNext, { timeout: 2000 });
+      } else {
+        setTimeout(loadNext, 16);
+      }
+    }
+  };
+  if (typeof requestIdleCallback !== 'undefined') {
+    requestIdleCallback(loadNext, { timeout: 2000 });
+  } else {
+    setTimeout(loadNext, 16);
+  }
+}
+
 function updateSelectionControls() {
   els.selectedCount.textContent = `已选 ${state.selected.size} 条`;
   els.copyAI.textContent = state.selected.size > 1 ? '复制组合' : '复制当前并隐藏';
@@ -210,9 +249,9 @@ function updateSelection(id) {
 function renderGalleryItem(item) {
   const selected = state.selected.has(item.id);
   const focused = state.keyboardFocusVisible && state.focusedId === item.id;
-  const galleryImage = item.imageUrl || item.groupImages?.[0]?.thumbnailUrl || item.groupImages?.[0]?.imageUrl;
+  const galleryImage = item.thumbnailUrl || item.imageUrl || item.groupImages?.[0]?.thumbnailUrl || item.groupImages?.[0]?.imageUrl;
   const preview = galleryImage
-    ? `<img loading="lazy" src="${galleryImage}" draggable="true" alt="clipboard image" />`
+    ? `<img loading="lazy" decoding="async" fetchpriority="low" src="${galleryImage}" draggable="true" alt="clipboard image" />`
     : `<p>${escapeHtml(item.text || item.html || '空内容')}</p>`;
   const tags = (item.tags || []).map((tag) => `<span>${escapeHtml(tag)}</span>`).join('');
   return `
@@ -240,12 +279,12 @@ function renderGalleryItem(item) {
 function renderListItem(item) {
   const selected = state.selected.has(item.id);
   const focused = state.keyboardFocusVisible && state.focusedId === item.id;
-  const rowImage = item.imageUrl || item.groupImages?.[0]?.thumbnailUrl || item.groupImages?.[0]?.imageUrl;
+  const rowImage = item.thumbnailUrl || item.imageUrl || item.groupImages?.[0]?.thumbnailUrl || item.groupImages?.[0]?.imageUrl;
   const imageStack = item.kind === 'imageGroup' && item.groupImages?.length
-    ? `<div class="image-stack">${item.groupImages.slice(0, 3).map((imageItem) => `<img loading="lazy" src="${imageItem.thumbnailUrl || imageItem.imageUrl}" draggable="true" alt="clipboard image" />`).join('')}</div>`
+    ? `<div class="image-stack">${item.groupImages.slice(0, 3).map((imageItem) => `<img loading="lazy" decoding="async" fetchpriority="low" src="${imageItem.thumbnailUrl || imageItem.imageUrl}" draggable="true" alt="clipboard image" />`).join('')}</div>`
     : '';
   const image = imageStack || (rowImage
-    ? `<img loading="lazy" src="${rowImage}" data-full-src="${item.imageUrl || rowImage}" draggable="true" alt="clipboard image" />`
+    ? `<img loading="lazy" decoding="async" fetchpriority="low" src="${rowImage}" data-full-src="${item.imageUrl || rowImage}" draggable="true" alt="clipboard image" />`
     : `<div class="list-kind">${kindLabel(item.kind).slice(0, 1)}</div>`);
   const rawText = item.groupText || item.text || item.html || (rowImage ? '图片' : '空内容');
   const text = escapeHtml(rawText);
@@ -311,6 +350,7 @@ function setItems(items) {
   state.selected = new Set([...state.selected].filter((id) => ids.has(id)));
   if (state.detailId && !ids.has(state.detailId)) closeDetail();
   render();
+  warmupThumbnailCache(items);
 }
 
 function findItem(id) {
@@ -535,6 +575,116 @@ function closeSettings() {
   els.settingsOverlay.hidden = true;
 }
 
+function updateTrashButton(count = 0) {
+  if (!els.trashBtn) return;
+  els.trashBtn.hidden = count <= 0;
+  els.trashBtn.title = count > 0 ? `恢复 ${count} 条刚刚清理的记录` : '没有可恢复记录';
+}
+
+function stopMiddlePan() {
+  if (!middlePan) return;
+  if (middlePan.pointerId != null && middlePan.target?.releasePointerCapture) {
+    try {
+      middlePan.target.releasePointerCapture(middlePan.pointerId);
+    } catch {
+      // The pointer may already be released by the browser.
+    }
+  }
+  middlePan = null;
+  els.items.classList.remove('middle-panning');
+  if (middlePanFrame) {
+    cancelAnimationFrame(middlePanFrame);
+    middlePanFrame = 0;
+  }
+}
+
+function runMiddlePan(timestamp) {
+  if (!middlePan) {
+    middlePanFrame = 0;
+    return;
+  }
+  const dt = middlePan.lastTimestamp ? Math.min(timestamp - middlePan.lastTimestamp, 50) : 16.67;
+  middlePan.lastTimestamp = timestamp;
+
+  const distance = middlePan.currentY - middlePan.startY;
+  const deadZone = 6;
+  const magnitude = Math.max(0, Math.abs(distance) - deadZone);
+  // velocity 单位: px/ms，42px/frame ÷ 16.67ms = 2.52px/ms
+  const targetSpeed = magnitude > 0 ? Math.sign(distance) * Math.min(2.52, magnitude * 0.0108) : 0;
+  const alpha = 1 - Math.pow(0.72, dt / 16.67);
+  middlePan.velocity = middlePan.velocity * (1 - alpha) + targetSpeed * alpha;
+  if (Math.abs(middlePan.velocity) > 0.006) {
+    els.items.scrollTop += middlePan.velocity * dt;
+  }
+  middlePanFrame = requestAnimationFrame(runMiddlePan);
+}
+
+function startMiddlePan(event) {
+  if (event.button !== 1) return false;
+  event.preventDefault();
+  event.stopPropagation();
+  if (middlePan) return true;
+  middlePan = {
+    startY: event.clientY,
+    currentY: event.clientY,
+    velocity: 0,
+    pointerId: event.pointerId,
+    target: event.currentTarget,
+    lastTimestamp: null
+  };
+  if (event.pointerId != null && event.currentTarget?.setPointerCapture) {
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Some synthetic mouse events do not support pointer capture.
+    }
+  }
+  els.items.classList.add('middle-panning');
+  if (!middlePanFrame) middlePanFrame = requestAnimationFrame(runMiddlePan);
+  return true;
+}
+
+function updateMiddlePan(event) {
+  if (!middlePan) return;
+  middlePan.currentY = event.clientY;
+}
+
+function endMiddlePan(event) {
+  if (!middlePan || (event.button != null && event.button !== 1)) return;
+  stopMiddlePan();
+}
+
+function markListScrolling() {
+  els.items.classList.add('is-scrolling');
+  clearTimeout(scrollIdleTimer);
+  scrollIdleTimer = setTimeout(() => {
+    els.items.classList.remove('is-scrolling');
+  }, 140);
+}
+
+function rememberClickSelection(id) {
+  clickSelectionSnapshot = {
+    id,
+    wasSelected: state.selected.has(id),
+    time: performance.now()
+  };
+}
+
+function restoreDoubleClickSelection(id) {
+  if (
+    !clickSelectionSnapshot ||
+    clickSelectionSnapshot.id !== id ||
+    performance.now() - clickSelectionSnapshot.time > 600
+  ) {
+    return;
+  }
+  if (clickSelectionSnapshot.wasSelected) state.selected.add(id);
+  else state.selected.delete(id);
+  clickSelectionSnapshot = null;
+  updateSelectionControls();
+  updateSelectedElement(id);
+}
+
 function displayShortcut(shortcut) {
   return String(shortcut || '')
     .replace(/CommandOrControl/g, 'Command')
@@ -675,15 +825,11 @@ els.items.addEventListener('click', async (event) => {
   hideKeyboardFocus();
 
   if (!button) {
-    const now = performance.now();
-    const isDoubleClick = event.detail >= 2 || (lastItemClick.id === id && now - lastItemClick.time < 360);
-    lastItemClick = { id, time: now };
-    if (isDoubleClick) {
+    if (event.detail >= 2) {
       event.preventDefault();
-      event.stopPropagation();
-      openDetail(id);
       return;
     }
+    rememberClickSelection(id);
     updateSelection(id);
     return;
   }
@@ -714,6 +860,35 @@ els.items.addEventListener('contextmenu', (event) => {
   openContextMenu(card.dataset.id, event.clientX, event.clientY);
 });
 
+els.items.addEventListener('scroll', markListScrolling, { passive: true });
+
+els.items.addEventListener('mousedown', (event) => {
+  startMiddlePan(event);
+});
+
+els.items.addEventListener('pointerdown', (event) => {
+  startMiddlePan(event);
+});
+
+els.items.addEventListener('pointermove', updateMiddlePan, { passive: true });
+els.items.addEventListener('pointerup', endMiddlePan);
+els.items.addEventListener('pointercancel', stopMiddlePan);
+els.items.addEventListener('lostpointercapture', stopMiddlePan);
+
+els.items.addEventListener('auxclick', (event) => {
+  if (event.button === 1) event.preventDefault();
+});
+
+window.addEventListener('mousemove', (event) => {
+  updateMiddlePan(event);
+}, { passive: true });
+
+window.addEventListener('mouseup', (event) => {
+  endMiddlePan(event);
+});
+
+window.addEventListener('blur', stopMiddlePan);
+
 els.items.addEventListener('dragstart', (event) => {
   const card = event.target.closest('.clip-card, .clip-row');
   if (!card || (card.dataset.kind !== 'image' && card.dataset.kind !== 'imageGroup')) return;
@@ -735,6 +910,7 @@ els.items.addEventListener('dblclick', (event) => {
   if (!card) return;
   event.preventDefault();
   event.stopPropagation();
+  restoreDoubleClickSelection(card.dataset.id);
   openDetail(card.dataset.id);
 });
 
@@ -781,8 +957,10 @@ els.pauseBtn.addEventListener('click', async () => {
   render();
 });
 
-els.clearBtn.addEventListener('click', async () => {
-  await window.clipAPI.clearHistory();
+els.trashBtn.addEventListener('click', async () => {
+  const restored = await window.clipAPI.restoreTrash();
+  els.status.textContent = restored ? `已恢复 ${restored} 条记录` : '没有可恢复记录';
+  setTimeout(() => (els.status.textContent = '本地保存，不上传'), 1800);
 });
 
 els.clearSelection.addEventListener('click', () => {
@@ -944,6 +1122,7 @@ document.addEventListener('keydown', (event) => {
 });
 
 window.clipAPI.onHistoryChanged(setItems);
+window.clipAPI.onTrashChanged(updateTrashButton);
 window.clipAPI.onCapturePaused((paused) => {
   state.paused = paused;
   render();
@@ -955,3 +1134,4 @@ window.clipAPI.getSettings().then((settings) => {
   render();
 });
 window.clipAPI.getHistory().then(setItems);
+window.clipAPI.getTrashCount().then(updateTrashButton);

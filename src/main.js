@@ -5,15 +5,17 @@ const crypto = require('crypto');
 const { execFile } = require('child_process');
 const { pathToFileURL } = require('url');
 
-const MAX_ITEMS = 300;
+const MAX_ITEMS = 1000;
 const POLL_MS = 650;
 
 let mainWindow;
 let previewWindow;
 let tray;
 let history = [];
+let trash = [];
 let pinnedIds = new Set();
 let lastSignature = '';
+let lastPollQuickCheck = '';
 let ignoredClipboardSignatures = new Set();
 let ignoredClipboardTexts = new Set();
 let ignoredClipboardFileKeys = new Set();
@@ -86,18 +88,46 @@ function loadHistory() {
     const raw = fs.readFileSync(dataPath(), 'utf8');
     const parsed = JSON.parse(raw);
     history = Array.isArray(parsed.history) ? parsed.history : [];
+    trash = Array.isArray(parsed.trash) ? parsed.trash : [];
     pinnedIds = new Set(Array.isArray(parsed.pinnedIds) ? parsed.pinnedIds : []);
     migrateImageDataToFiles();
+    hydrateImageSizes();
     removeMalformedImageTextGroups();
   } catch {
     history = [];
+    trash = [];
     pinnedIds = new Set();
   }
 }
 
 function saveHistory() {
   fs.mkdirSync(app.getPath('userData'), { recursive: true });
-  fs.writeFileSync(dataPath(), JSON.stringify({ history, pinnedIds: [...pinnedIds] }, null, 2));
+  fs.writeFileSync(dataPath(), JSON.stringify({ history, trash, pinnedIds: [...pinnedIds] }, null, 2));
+}
+
+function moveItemsToTrash(items, reason = 'delete') {
+  const deletedAt = new Date().toISOString();
+  const existing = new Set(trash.map((item) => item.id));
+  const moved = items
+    .filter(Boolean)
+    .map((item) => ({ ...item, deletedAt, deleteReason: reason }))
+    .filter((item) => {
+      if (existing.has(item.id)) return false;
+      existing.add(item.id);
+      return true;
+    });
+  if (!moved.length) return 0;
+  trash = [...moved, ...trash].slice(0, 1000);
+  return moved.length;
+}
+
+function restoreAllTrash() {
+  const restored = trash.map(({ deletedAt, deleteReason, ...item }) => item);
+  if (!restored.length) return 0;
+  const activeIds = new Set(history.map((item) => item.id));
+  history = [...restored.filter((item) => !activeIds.has(item.id)), ...history].slice(0, MAX_ITEMS);
+  trash = [];
+  return restored.length;
 }
 
 function dataUrlToBuffer(dataUrl) {
@@ -110,8 +140,33 @@ function writeImageAssets(signature, image) {
   const imagePath = path.join(assetsDir(), `${signature}.png`);
   const thumbnailPath = path.join(assetsDir(), `${signature}-thumb.png`);
   fs.writeFileSync(imagePath, image.toPNG());
-  fs.writeFileSync(thumbnailPath, image.resize({ width: Math.min(420, image.getSize().width) }).toPNG());
+  fs.writeFileSync(thumbnailPath, image.resize({ width: Math.min(180, image.getSize().width) }).toPNG());
   return { imagePath, thumbnailPath };
+}
+
+function imageSizeFromPath(imagePath) {
+  if (!imagePath || !fs.existsSync(imagePath)) return null;
+  const image = nativeImage.createFromPath(imagePath);
+  if (!image || image.isEmpty()) return null;
+  const size = image.getSize();
+  return size.width && size.height ? size : null;
+}
+
+function hydrateImageSizes() {
+  let changed = false;
+  const hydrateItem = (item) => {
+    if (item.imagePath && (!item.imageSize?.width || !item.imageSize?.height)) {
+      const size = imageSizeFromPath(item.imagePath);
+      if (size) {
+        item.imageSize = size;
+        changed = true;
+      }
+    }
+    if (Array.isArray(item.groupItems)) item.groupItems.forEach(hydrateItem);
+  };
+  history.forEach(hydrateItem);
+  trash.forEach(hydrateItem);
+  if (changed) saveHistory();
 }
 
 function migrateImageDataToFiles() {
@@ -367,7 +422,11 @@ function readClipboardItem() {
   if (!text && !html && !hasImage) return null;
 
   const imageSize = hasImage ? image.getSize() : null;
+  const quickCheck = `${text}||${html.length}||${hasImage ? `${imageSize.width}x${imageSize.height}` : ''}`;
+  if (quickCheck === lastPollQuickCheck) return null;
+  lastPollQuickCheck = quickCheck;
   const signature = hash([text, html, hasImage ? image.toDataURL() : ''].join('\n--clip--\n'));
+  if (signature === lastSignature) return null;
   const imageAssets = hasImage ? writeImageAssets(signature, image) : {};
   const kind = detectKind(text, html, image);
 
@@ -443,6 +502,7 @@ function pollClipboard() {
 function broadcast() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   mainWindow.webContents.send('history:changed', serializeHistory());
+  mainWindow.webContents.send('trash:changed', trash.length);
 }
 
 function serializeHistory() {
@@ -906,6 +966,14 @@ app.whenReady().then(() => {
   registerConfiguredShortcuts();
 
   ipcMain.handle('history:get', () => serializeHistory());
+  ipcMain.handle('trash:count', () => trash.length);
+  ipcMain.handle('trash:restore', () => {
+    const restored = restoreAllTrash();
+    if (!restored) return 0;
+    saveHistory();
+    broadcast();
+    return restored;
+  });
   ipcMain.handle('window:hide', () => {
     hideMainWindow();
     return true;
@@ -988,6 +1056,9 @@ app.whenReady().then(() => {
     return true;
   });
   ipcMain.handle('item:delete', (_event, id) => {
+    const item = history.find((entry) => entry.id === id);
+    if (!item) return false;
+    moveItemsToTrash([item], 'delete');
     history = history.filter((entry) => entry.id !== id);
     pinnedIds.delete(id);
     saveHistory();
@@ -1019,10 +1090,12 @@ app.whenReady().then(() => {
     return Boolean(paused);
   });
   ipcMain.handle('history:clear', () => {
+    const removable = history.filter((item) => !pinnedIds.has(item.id));
+    moveItemsToTrash(removable, 'clear');
     history = history.filter((item) => pinnedIds.has(item.id));
     saveHistory();
     broadcast();
-    return true;
+    return removable.length;
   });
 });
 
