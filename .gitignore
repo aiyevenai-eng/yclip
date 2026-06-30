@@ -3,3 +3,4 @@ release/
 dist/
 .DS_Store
 *.log
+src/helpers/copy-monitor

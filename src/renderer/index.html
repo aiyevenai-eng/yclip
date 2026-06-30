@@ -16,9 +16,8 @@
             <button id="clearSearch" class="ghost" title="清空搜索">×</button>
           </div>
           <div class="window-actions">
-            <button id="pauseBtn" class="pill" title="暂停或恢复剪贴板监听">监听中</button>
             <button id="settingsBtn" class="icon-btn" title="设置">⚙</button>
-            <button id="clearBtn" class="icon-btn" title="清理未固定记录">⌫</button>
+            <button id="trashBtn" class="icon-btn" title="恢复刚刚清理的记录" hidden>↶</button>
           </div>
         </header>
 
@@ -30,11 +29,12 @@
           <button class="filter" data-filter="image">图片</button>
           <button class="filter" data-filter="favorite">收藏</button>
         </nav>
+        <nav id="favoriteCategories" class="favorite-categories" aria-label="favorite categories" hidden></nav>
 
         <section class="content">
           <section class="items-wrap">
             <div class="section-head">
-              <h1>最近使用</h1>
+              <h1 id="sectionTitle">最近使用</h1>
               <div class="section-tools">
                 <span id="countText">0 记录</span>
                 <div class="view-toggle" aria-label="view mode">
@@ -47,17 +47,18 @@
             <div id="items" class="items"></div>
             <div id="emptyState" class="empty">
               <div class="empty-icon">⌘</div>
-              <h2>复制任意内容后会出现在这里</h2>
-              <p>文本、代码、链接和图片都会被整理成适合 AI 使用的片段。</p>
+              <h2 id="emptyTitle">复制任意内容后会出现在这里</h2>
+              <p id="emptyDesc">文本、代码、链接和图片都会被整理成适合 AI 使用的片段。</p>
             </div>
           </section>
         </section>
         <section id="selectionBar" class="selection-bar" hidden>
           <span id="selectedCount">已选 0 条</span>
-          <button id="copyOne" class="secondary">复制当前项</button>
           <button id="copyAI" class="primary">复制组合</button>
+          <button id="deleteSelected" class="danger">删除</button>
           <button id="clearSelection" class="secondary">取消选择</button>
         </section>
+        <div id="contextMenuBackdrop" class="context-menu-backdrop" hidden></div>
         <div id="contextMenu" class="context-menu" hidden></div>
       </section>
       <section id="detailOverlay" class="detail-overlay" hidden>
@@ -110,6 +111,38 @@
           </div>
           <footer class="settings-footer">
             <button id="settingsSave" class="primary">保存设置</button>
+          </footer>
+        </article>
+      </section>
+      <section id="favoriteOverlay" class="favorite-overlay" hidden>
+        <article class="favorite-panel">
+          <header class="favorite-head">
+            <div>
+              <strong>编辑收藏</strong>
+              <span>命名和分类</span>
+            </div>
+            <button id="favoriteClose" class="icon-btn" title="关闭">×</button>
+          </header>
+          <div class="favorite-body">
+            <label class="setting-row">
+              <span>收藏名称</span>
+              <input id="favoriteName" placeholder="例如：兔子角色设定" />
+            </label>
+            <label class="setting-row">
+              <span>分类</span>
+              <select id="favoriteCategory"></select>
+            </label>
+            <div id="newFavoriteCategoryWrap" class="new-favorite-category" hidden>
+              <label class="setting-row">
+                <span>新建分类</span>
+                <input id="newFavoriteCategory" placeholder="例如：提示词" />
+              </label>
+            </div>
+            <button id="newFavoriteCategoryBtn" class="secondary favorite-new-category" type="button">+ 新建分类</button>
+            <p class="settings-hint">收藏页会按分类显示；不填名称时仍显示原剪贴板内容。</p>
+          </div>
+          <footer class="favorite-footer">
+            <button id="favoriteSave" class="primary">保存收藏</button>
           </footer>
         </article>
       </section>

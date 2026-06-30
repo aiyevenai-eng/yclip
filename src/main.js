@@ -2,11 +2,18 @@ const { app, BrowserWindow, clipboard, globalShortcut, ipcMain, Menu, nativeImag
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { execFile } = require('child_process');
+const { execFile, spawn } = require('child_process');
 const { pathToFileURL } = require('url');
 
 const MAX_ITEMS = 1000;
 const POLL_MS = 650;
+const HIDDEN_POLL_MS = 2500;
+const COPY_WINDOW_POLL_MS = 250;
+const MIN_WINDOW_WIDTH = 640;
+const MIN_WINDOW_HEIGHT = 620;
+const THUMBNAIL_MAX_WIDTH = 640;
+const THUMBNAIL_MIN_WIDTH = 480;
+const FALLBACK_SHORTCUTS = ['Alt+Space', 'CommandOrControl+Shift+V'];
 
 let mainWindow;
 let previewWindow;
@@ -16,23 +23,39 @@ let trash = [];
 let pinnedIds = new Set();
 let lastSignature = '';
 let lastPollQuickCheck = '';
+
 let ignoredClipboardSignatures = new Set();
 let ignoredClipboardTexts = new Set();
 let ignoredClipboardFileKeys = new Set();
 let pollTimer;
+let capturePaused = false;
+let pendingHistoryBroadcast = false;
+let copyMonitorProcess;
+let copyMonitorReady = false;
+let copyMonitorUnavailable = false;
+
+let internalClipboardWriteUntil = 0;
 let previousAppBundleId = '';
 let blurHideTimer;
+let boundsSaveTimer;
+let pendingHideTimer;
 let ignoreClipboardUntil = 0;
+let suppressBlurHideUntil = 0;
 let settings = {
   shortcuts: ['Alt+Space', 'CommandOrControl+Shift+V', 'Control+Q'],
   launchAtLogin: false,
-  defaultView: 'list'
+  defaultView: 'list',
+  windowBounds: null
 };
 let registeredShortcuts = [];
+const MAIN_WINDOW_TOP_LEVEL = 'screen-saver';
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
-  app.exit(0);
+  // Give the existing instance 2s to respond (show its window).
+  // If the socket is stale / process is hung, Electron will have already
+  // failed the IPC and we just exit — the user can try again.
+  setTimeout(() => app.exit(0), 2000);
 }
 
 function dataPath() {
@@ -139,8 +162,9 @@ function writeImageAssets(signature, image) {
   fs.mkdirSync(assetsDir(), { recursive: true });
   const imagePath = path.join(assetsDir(), `${signature}.png`);
   const thumbnailPath = path.join(assetsDir(), `${signature}-thumb.png`);
+  const imageWidth = image.getSize().width;
   fs.writeFileSync(imagePath, image.toPNG());
-  fs.writeFileSync(thumbnailPath, image.resize({ width: Math.min(180, image.getSize().width) }).toPNG());
+  fs.writeFileSync(thumbnailPath, image.resize({ width: Math.min(THUMBNAIL_MAX_WIDTH, imageWidth), quality: 'best' }).toPNG());
   return { imagePath, thumbnailPath };
 }
 
@@ -150,6 +174,24 @@ function imageSizeFromPath(imagePath) {
   if (!image || image.isEmpty()) return null;
   const size = image.getSize();
   return size.width && size.height ? size : null;
+}
+
+function refreshThumbnailIfNeeded(item) {
+  if (!item.imagePath || !fs.existsSync(item.imagePath)) return false;
+  const sourceSize = imageSizeFromPath(item.imagePath);
+  if (!sourceSize?.width || sourceSize.width <= THUMBNAIL_MIN_WIDTH) return false;
+
+  const currentSize = imageSizeFromPath(item.thumbnailPath);
+  if (currentSize?.width >= Math.min(THUMBNAIL_MIN_WIDTH, sourceSize.width)) return false;
+
+  fs.mkdirSync(assetsDir(), { recursive: true });
+  const thumbnailPath = item.thumbnailPath || path.join(assetsDir(), `${item.signature || hash(item.imagePath)}-thumb.png`);
+  const image = nativeImage.createFromPath(item.imagePath);
+  if (!image || image.isEmpty()) return false;
+
+  fs.writeFileSync(thumbnailPath, image.resize({ width: Math.min(THUMBNAIL_MAX_WIDTH, sourceSize.width), quality: 'best' }).toPNG());
+  item.thumbnailPath = thumbnailPath;
+  return true;
 }
 
 function hydrateImageSizes() {
@@ -162,6 +204,7 @@ function hydrateImageSizes() {
         changed = true;
       }
     }
+    if (refreshThumbnailIfNeeded(item)) changed = true;
     if (Array.isArray(item.groupItems)) item.groupItems.forEach(hydrateItem);
   };
   history.forEach(hydrateItem);
@@ -268,13 +311,15 @@ function loadSettings() {
     settings = {
       shortcuts: Array.isArray(parsed.shortcuts) && parsed.shortcuts.length ? parsed.shortcuts : settings.shortcuts,
       launchAtLogin: Boolean(parsed.launchAtLogin),
-      defaultView: parsed.defaultView === 'gallery' ? 'gallery' : 'list'
+      defaultView: parsed.defaultView === 'gallery' ? 'gallery' : 'list',
+      windowBounds: normalizeWindowBounds(parsed.windowBounds)
     };
   } catch {
     settings = {
       shortcuts: ['Alt+Space', 'CommandOrControl+Shift+V', 'Control+Q'],
       launchAtLogin: false,
-      defaultView: 'list'
+      defaultView: 'list',
+      windowBounds: null
     };
   }
 }
@@ -282,6 +327,45 @@ function loadSettings() {
 function saveSettings() {
   fs.mkdirSync(app.getPath('userData'), { recursive: true });
   fs.writeFileSync(settingsPath(), JSON.stringify(settings, null, 2));
+}
+
+function normalizeWindowBounds(bounds) {
+  if (!bounds || typeof bounds !== 'object') return null;
+  const width = Math.round(Number(bounds.width));
+  const height = Math.round(Number(bounds.height));
+  const x = Math.round(Number(bounds.x));
+  const y = Math.round(Number(bounds.y));
+  if (![x, y, width, height].every(Number.isFinite)) return null;
+  return {
+    x,
+    y,
+    width: Math.max(MIN_WINDOW_WIDTH, width),
+    height: Math.max(MIN_WINDOW_HEIGHT, height)
+  };
+}
+
+function boundsFitDisplay(bounds) {
+  if (!bounds) return false;
+  const displays = screen.getAllDisplays();
+  return displays.some((display) => {
+    const area = display.workArea;
+    const horizontal = bounds.x < area.x + area.width - 80 && bounds.x + bounds.width > area.x + 80;
+    const vertical = bounds.y < area.y + area.height - 80 && bounds.y + bounds.height > area.y + 80;
+    return horizontal && vertical;
+  });
+}
+
+function saveMainWindowBounds() {
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isMinimized() || mainWindow.isFullScreen()) return;
+  const nextBounds = normalizeWindowBounds(mainWindow.getBounds());
+  if (!nextBounds) return;
+  settings.windowBounds = nextBounds;
+  saveSettings();
+}
+
+function queueMainWindowBoundsSave() {
+  clearTimeout(boundsSaveTimer);
+  boundsSaveTimer = setTimeout(saveMainWindowBounds, 250);
 }
 
 function applyLaunchAtLogin() {
@@ -296,13 +380,131 @@ function registerConfiguredShortcuts(shortcuts = settings.shortcuts) {
   registeredShortcuts = [];
 
   const failed = [];
-  const uniqueShortcuts = [...new Set(shortcuts.map((item) => String(item || '').trim()).filter(Boolean))];
+  const requestedShortcuts = shortcuts.map((item) => String(item || '').trim()).filter(Boolean);
+  const requestedSet = new Set(requestedShortcuts);
+  const uniqueShortcuts = [...new Set([...(requestedShortcuts.length ? requestedShortcuts : []), ...FALLBACK_SHORTCUTS])];
   uniqueShortcuts.forEach((shortcut) => {
     const ok = globalShortcut.register(shortcut, toggleWindow);
     if (ok) registeredShortcuts.push(shortcut);
-    else failed.push(shortcut);
+    else if (requestedSet.has(shortcut)) failed.push(shortcut);
   });
   return failed;
+}
+
+let blockCaptureUntil = 0; // set only when AutoGLM's nothing-selected save-step is detected
+let copyWindowStartTime = 0;
+let clipboardSigAtCopy = null; // clipboard signature 30ms after COPY (user's actual selection)
+let pendingCopyQuickCheck = null; // quickCheck at 30ms, for poll filtering
+let copyGestureSeq = 0;
+const USER_COPY_WINDOW_MS = 3000;
+
+function currentQuickCheck() {
+  const text = normalizeText(clipboard.readText());
+  const html = clipboard.readHTML();
+  const image = clipboard.readImage();
+  const hasImage = image && !image.isEmpty();
+  const imageSize = hasImage ? image.getSize() : null;
+  return `${text}||${html.length}||${hasImage ? `${imageSize.width}x${imageSize.height}` : ''}`;
+}
+
+function markUserCopyGesture() {
+  const seq = ++copyGestureSeq;
+  copyWindowStartTime = Date.now();
+  clipboardSigAtCopy = null;
+  pendingCopyQuickCheck = null;
+  scheduleClipboardPoll(COPY_WINDOW_POLL_MS);
+
+  // 30ms: long enough for the app to write user's selection to clipboard,
+  // but far too short for any cloud voice recognition to complete.
+  setTimeout(() => {
+    if (copyGestureSeq !== seq) return;
+    const qc = currentQuickCheck();
+    const sig = currentClipboardSignature();
+    if (!sig || qc === lastPollQuickCheck) {
+      // Clipboard unchanged → AutoGLM save-gesture, nothing selected → block captures
+      // for the voice-write window so the incoming voice text isn't recorded
+      blockCaptureUntil = Date.now() + USER_COPY_WINDOW_MS;
+    } else {
+      // Clipboard changed → real user copy → lock in this content
+      clipboardSigAtCopy = sig;
+      pendingCopyQuickCheck = qc;
+    }
+  }, 30);
+}
+
+function markUserPasteGesture() {
+  copyGestureSeq++; // invalidate any pending setTimeout
+
+  if (clipboardSigAtCopy !== null) {
+    const currentSig = currentClipboardSignature();
+    if (currentSig !== clipboardSigAtCopy) {
+      // Clipboard changed between our snapshot and now → AutoGLM wrote voice text
+      // Undo any text items captured during this copy window
+      const windowStart = copyWindowStartTime;
+      const before = history.length;
+      history = history.filter(
+        (item) => item.kind === 'image' || new Date(item.createdAt).getTime() < windowStart
+      );
+      if (history.length < before) {
+        lastSignature = history[0]?.signature || '';
+        saveHistory();
+        broadcast();
+      }
+    }
+  }
+
+  clipboardSigAtCopy = null;
+  pendingCopyQuickCheck = null;
+  copyWindowStartTime = 0;
+}
+
+function markInternalClipboardWrite(duration = 5000) {
+  internalClipboardWriteUntil = Math.max(internalClipboardWriteUntil, Date.now() + duration);
+}
+
+function shouldAcceptClipboardCapture() {
+  if (!copyMonitorReady) return true;
+  if (Date.now() < internalClipboardWriteUntil) return true;
+  // Captures are accepted by default — e.g. clicking a "Copy" button in an app
+  // never sends a Cmd+C keystroke, so it must not require one. Only the narrow
+  // window right after a detected AutoGLM nothing-selected save-step is blocked.
+  return Date.now() >= blockCaptureUntil;
+}
+
+function startCopyMonitor() {
+  if (copyMonitorUnavailable) return;
+  if (copyMonitorProcess) return;
+  const helperBinaryPath = path.join(__dirname, 'helpers', 'copy-monitor');
+  const helperScriptPath = path.join(__dirname, 'helpers', 'copy-monitor.swift');
+  const command = fs.existsSync(helperBinaryPath) ? helperBinaryPath : '/usr/bin/swift';
+  const args = fs.existsSync(helperBinaryPath) ? [] : [helperScriptPath];
+  if (!fs.existsSync(helperBinaryPath) && !fs.existsSync(helperScriptPath)) return;
+
+  copyMonitorProcess = spawn(command, args, { stdio: ['ignore', 'pipe', 'ignore'] });
+  copyMonitorProcess.stdout.on('data', (chunk) => {
+    String(chunk || '').split(/\r?\n/).forEach((line) => {
+      const value = line.trim();
+      if (!value) return;
+      if (value === 'READY') copyMonitorReady = true;
+
+      if (value === 'UNAVAILABLE') {
+        copyMonitorReady = false;
+        copyMonitorUnavailable = true;
+      }
+      if (value === 'COPY' || value === 'CUT') markUserCopyGesture();
+      if (value === 'PASTE') markUserPasteGesture();
+    });
+  });
+  copyMonitorProcess.on('exit', () => {
+    copyMonitorProcess = null;
+    copyMonitorReady = false;
+    if (copyMonitorUnavailable) return;
+    setTimeout(startCopyMonitor, 1500);
+  });
+  copyMonitorProcess.on('error', () => {
+    copyMonitorProcess = null;
+    copyMonitorReady = false;
+  });
 }
 
 function runAppleScript(script) {
@@ -351,32 +553,90 @@ function centerMainWindowOnActiveDisplay() {
   });
 }
 
+function restoreMainWindowBounds() {
+  if (!mainWindow) return false;
+  const bounds = normalizeWindowBounds(settings.windowBounds);
+  if (!bounds || !boundsFitDisplay(bounds)) return false;
+  mainWindow.setBounds(bounds);
+  return true;
+}
+
 function prepareMainWindowForOverlay() {
   if (!mainWindow) return;
   mainWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
-  mainWindow.setAlwaysOnTop(true, 'screen-saver');
+  mainWindow.setAlwaysOnTop(true, MAIN_WINDOW_TOP_LEVEL);
+  restoreMainWindowBounds();
   centerMainWindowOnActiveDisplay();
 }
 
-function hideMainWindow() {
+function cancelPendingHide() {
+  clearTimeout(blurHideTimer);
+  clearTimeout(pendingHideTimer);
+}
+
+function hideMainWindow(options = {}) {
   if (!mainWindow || mainWindow.isDestroyed()) return;
+  clearTimeout(pendingHideTimer);
+  const saveBounds = options.saveBounds !== false;
   mainWindow.hide();
+  if (saveBounds) queueMainWindowBoundsSave();
+  scheduleClipboardPoll(HIDDEN_POLL_MS);
+}
+
+function scheduleHideMainWindow(delay = 0, options = {}) {
+  clearTimeout(pendingHideTimer);
+  pendingHideTimer = setTimeout(() => {
+    pendingHideTimer = null;
+    hideMainWindow(options);
+  }, delay);
 }
 
 function showMainWindow() {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
-  rememberFrontmostApp().finally(() => {
-    prepareMainWindowForOverlay();
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.show();
-    mainWindow.focus();
-    broadcast();
-  });
+  if (!mainWindow || mainWindow.isDestroyed()) createWindow();
+  suppressBlurHideUntil = Date.now() + 1800;
+  cancelPendingHide();
+  app.show();
+  app.focus({ steal: true });
+  prepareMainWindowForOverlay();
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.moveTop();
+  mainWindow.focus();
+  broadcast({ force: true });
+  scheduleClipboardPoll(COPY_WINDOW_POLL_MS);
+}
+
+function restoreMainWindowAfterPreview() {
+  if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible()) return;
+  clearTimeout(blurHideTimer);
+  mainWindow.setAlwaysOnTop(true, MAIN_WINDOW_TOP_LEVEL);
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
 }
 
 function quitApp() {
   app.isQuitting = true;
+  globalShortcut.unregisterAll();
+  clearTimeout(pollTimer);
+  if (copyMonitorProcess) {
+    try { copyMonitorProcess.kill('SIGKILL'); } catch {}
+    copyMonitorProcess = null;
+  }
   app.quit();
+  // Force exit if app.quit() hangs (e.g. window-all-closed isn't firing)
+  setTimeout(() => process.exit(0), 800);
+}
+
+function createDockMenu() {
+  if (!app.dock) return;
+  app.dock.setMenu(
+    Menu.buildFromTemplate([
+      { label: 'Show yclip', click: toggleWindow },
+      { type: 'separator' },
+      { label: 'Quit yclip', click: quitApp }
+    ])
+  );
 }
 
 function createApplicationMenu() {
@@ -401,6 +661,7 @@ function createApplicationMenu() {
 }
 
 function ignoreNextClipboardText(text, signature) {
+  markInternalClipboardWrite();
   const normalized = normalizeText(text);
   if (signature) ignoredClipboardSignatures.add(signature);
   if (normalized) ignoredClipboardTexts.add(normalized);
@@ -495,12 +756,43 @@ function addItem(item) {
   broadcast();
 }
 
-function pollClipboard() {
-  addItem(readClipboardItem());
+function nextClipboardPollDelay() {
+  if (copyWindowStartTime && Date.now() - copyWindowStartTime < USER_COPY_WINDOW_MS) return COPY_WINDOW_POLL_MS;
+  if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()) return POLL_MS;
+  return HIDDEN_POLL_MS;
 }
 
-function broadcast() {
+function scheduleClipboardPoll(delay = nextClipboardPollDelay()) {
+  if (capturePaused) return;
+  clearTimeout(pollTimer);
+  pollTimer = setTimeout(() => {
+    pollTimer = null;
+    pollClipboard();
+    scheduleClipboardPoll();
+  }, delay);
+}
+
+function pollClipboard() {
+  const item = readClipboardItem();
+  if (!item) return;
+  // Images are never produced by voice IME — always capture them regardless of gesture state
+  if (item.kind === 'image') {
+    addItem(item);
+    return;
+  }
+  // Text/HTML: require an explicit user copy gesture
+  if (!shouldAcceptClipboardCapture()) return;
+  if (copyMonitorReady && pendingCopyQuickCheck !== null && lastPollQuickCheck !== pendingCopyQuickCheck) return;
+  addItem(item);
+}
+
+function broadcast(options = {}) {
   if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (!options.force && !mainWindow.isVisible()) {
+    pendingHistoryBroadcast = true;
+    return;
+  }
+  pendingHistoryBroadcast = false;
   mainWindow.webContents.send('history:changed', serializeHistory());
   mainWindow.webContents.send('trash:changed', trash.length);
 }
@@ -530,6 +822,8 @@ function serializeHistory() {
     source: item.source,
     tags: item.tags,
     favorite: item.favorite,
+    favoriteName: item.favoriteName || '',
+    favoriteCategory: item.favoriteCategory || '',
     pinned: pinnedIds.has(item.id)
   }));
 }
@@ -605,6 +899,7 @@ function isImageLikeSelection(items) {
 }
 
 function ignoreNextClipboardImages(files) {
+  markInternalClipboardWrite();
   const signatures = uniqueExistingImageFiles(files)
     .map((file) => nativeImage.createFromPath(file))
     .filter((image) => image && !image.isEmpty())
@@ -626,6 +921,7 @@ async function writeImageFilesToClipboard(files) {
   if (existingFiles.length === 1) {
     const image = nativeImage.createFromPath(existingFiles[0]);
     if (!image.isEmpty()) {
+      markInternalClipboardWrite();
       clipboard.write({ image });
       return 1;
     }
@@ -636,6 +932,7 @@ async function writeImageFilesToClipboard(files) {
   }
 
   const plist = buildFilePathsPlist(existingFiles);
+  markInternalClipboardWrite();
   clipboard.writeBuffer('NSFilenamesPboardType', Buffer.from(plist, 'utf8'));
   return existingFiles.length;
 }
@@ -646,6 +943,7 @@ async function createImageGroupCopy(selectedItems, options = {}) {
   const uniqueItems = uniqueImageItemsFromSelection(selectedItems);
   const files = uniqueItems.map((item) => item.imagePath);
   if (!files.length) return null;
+  if (hideAfterCopy) hideMainWindow({ saveBounds: false });
 
   const groupText = imageGroupText(uniqueItems);
   const signature = hash(['image-group', ...files].join('\n--clip--\n'));
@@ -703,7 +1001,6 @@ async function createImageGroupCopy(selectedItems, options = {}) {
   lastSignature = signature;
   saveHistory();
   broadcast();
-  if (hideAfterCopy) hideMainWindow();
   const copyTask = writeImageFilesToClipboard(files);
   if (pasteAfterCopy) {
     await copyTask;
@@ -723,6 +1020,7 @@ async function createGroupCopy(ids, options = {}) {
   if (selectedItems.length > 1 && isImageLikeSelection(selectedItems)) {
     return createImageGroupCopy(selectedItems, options);
   }
+  if (hideAfterCopy) hideMainWindow({ saveBounds: false });
 
   const groupText = formatGroupText(selectedItems);
   const signature = hash([groupText, '', ''].join('\n--clip--\n'));
@@ -763,7 +1061,6 @@ async function createGroupCopy(ids, options = {}) {
   lastSignature = signature;
   saveHistory();
   broadcast();
-  if (hideAfterCopy) hideMainWindow();
   ignoreNextClipboardText(groupText, signature);
   clipboard.write({ text: groupText });
   if (pasteAfterCopy) pasteIntoPreviousApp();
@@ -774,8 +1071,8 @@ function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1120,
     height: 760,
-    minWidth: 900,
-    minHeight: 620,
+    minWidth: MIN_WINDOW_WIDTH,
+    minHeight: MIN_WINDOW_HEIGHT,
     title: 'AI Clipboard',
     transparent: true,
     backgroundColor: '#00000000',
@@ -786,7 +1083,9 @@ function createWindow() {
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
-      nodeIntegration: false
+      nodeIntegration: false,
+      backgroundThrottling: true,
+      spellcheck: false
     }
   });
 
@@ -798,12 +1097,24 @@ function createWindow() {
     }
   });
   mainWindow.once('ready-to-show', () => {
+    suppressBlurHideUntil = Date.now() + 1800;
+    cancelPendingHide();
+    app.show();
+    app.focus({ steal: true });
     prepareMainWindowForOverlay();
     mainWindow.show();
+    mainWindow.moveTop();
   });
+  mainWindow.on('show', cancelPendingHide);
+  mainWindow.on('moved', queueMainWindowBoundsSave);
+  mainWindow.on('resized', queueMainWindowBoundsSave);
   mainWindow.on('blur', () => {
+    // Remember which app is taking focus (for paste-back), before hiding.
+    // Delay 60ms so macOS finishes switching frontmost app.
+    setTimeout(() => rememberFrontmostApp(), 60);
     clearTimeout(blurHideTimer);
     blurHideTimer = setTimeout(() => {
+      if (Date.now() < suppressBlurHideUntil) return;
       if (previewWindow && !previewWindow.isDestroyed()) return;
       hideMainWindow();
     }, 120);
@@ -813,6 +1124,13 @@ function createWindow() {
       event.preventDefault();
       hideMainWindow();
     }
+  });
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+  });
+  mainWindow.webContents.on('render-process-gone', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.destroy();
+    mainWindow = null;
   });
 }
 
@@ -858,7 +1176,9 @@ function createPreviewWindow(item) {
     webPreferences: {
       preload: path.join(__dirname, 'preview-preload.js'),
       contextIsolation: true,
-      nodeIntegration: false
+      nodeIntegration: false,
+      backgroundThrottling: true,
+      spellcheck: false
     }
   });
   previewWindow = nextPreviewWindow;
@@ -880,12 +1200,9 @@ function createPreviewWindow(item) {
     });
   });
   nextPreviewWindow.on('closed', () => {
+    clearTimeout(blurHideTimer);
     if (previewWindow === nextPreviewWindow) previewWindow = null;
-    if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()) {
-      prepareMainWindowForOverlay();
-      mainWindow.show();
-      mainWindow.focus();
-    }
+    restoreMainWindowAfterPreview();
   });
   return true;
 }
@@ -910,8 +1227,11 @@ function createTray() {
 }
 
 function toggleWindow() {
-  if (!mainWindow) return;
-  if (mainWindow.isVisible()) {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    showMainWindow();
+    return;
+  }
+  if (mainWindow.isVisible() && mainWindow.isFocused()) {
     hideMainWindow();
   } else {
     showMainWindow();
@@ -919,11 +1239,12 @@ function toggleWindow() {
 }
 
 function setCapturePaused(paused) {
+  capturePaused = Boolean(paused);
   if (paused) {
-    clearInterval(pollTimer);
+    clearTimeout(pollTimer);
     pollTimer = null;
   } else if (!pollTimer) {
-    pollTimer = setInterval(pollClipboard, POLL_MS);
+    scheduleClipboardPoll(COPY_WINDOW_POLL_MS);
   }
   if (mainWindow) mainWindow.webContents.send('capture:paused', paused);
 }
@@ -957,11 +1278,13 @@ app.whenReady().then(() => {
   loadSettings();
   applyLaunchAtLogin();
   createApplicationMenu();
+  createDockMenu();
   createWindow();
   createTray();
+  startCopyMonitor();
   lastSignature = currentClipboardSignature() || lastSignature;
   pollClipboard();
-  pollTimer = setInterval(pollClipboard, POLL_MS);
+  scheduleClipboardPoll();
 
   registerConfiguredShortcuts();
 
@@ -975,8 +1298,11 @@ app.whenReady().then(() => {
     return restored;
   });
   ipcMain.handle('window:hide', () => {
-    hideMainWindow();
+    hideMainWindow({ saveBounds: false });
     return true;
+  });
+  ipcMain.on('window:hide-now', () => {
+    hideMainWindow({ saveBounds: false });
   });
   ipcMain.handle('settings:get', () => settings);
   ipcMain.handle('settings:save', (_event, nextSettings) => {
@@ -986,7 +1312,8 @@ app.whenReady().then(() => {
     const nextSavedSettings = {
       shortcuts: shortcuts.length ? shortcuts : ['Alt+Space'],
       launchAtLogin: Boolean(nextSettings?.launchAtLogin),
-      defaultView: nextSettings?.defaultView === 'gallery' ? 'gallery' : 'list'
+      defaultView: nextSettings?.defaultView === 'gallery' ? 'gallery' : 'list',
+      windowBounds: settings.windowBounds
     };
 
     const previousSettings = settings;
@@ -1004,7 +1331,7 @@ app.whenReady().then(() => {
   ipcMain.handle('item:copy', async (_event, id, options = {}) => {
     const item = history.find((entry) => entry.id === id);
     if (!item) return false;
-    if (options.hideAfterCopy) hideMainWindow();
+    if (options.hideAfterCopy) hideMainWindow({ saveBounds: false });
     if (item.kind === 'imageGroup') {
       await writeImageFilesToClipboard(imagePathsFromItems([item]));
     } else if (item.kind === 'group') {
@@ -1013,6 +1340,7 @@ app.whenReady().then(() => {
       clipboard.write({ text });
     } else if (item.imagePath) {
       const image = nativeImage.createFromPath(item.imagePath);
+      markInternalClipboardWrite();
       ignoredClipboardSignatures.add(hash(['', '', image.toDataURL()].join('\n--clip--\n')));
       clipboard.write({ image });
     } else {
@@ -1028,6 +1356,14 @@ app.whenReady().then(() => {
     return true;
   });
   ipcMain.handle('group:copy', (_event, ids, options = {}) => createGroupCopy(ids, options));
+  ipcMain.handle('text:pasteSelection', (_event, text, options = {}) => {
+    if (!text) return false;
+    if (options.hideAfterCopy) hideMainWindow({ saveBounds: false });
+    ignoreNextClipboardText(text, hash([normalizeText(text), '', ''].join('\n--clip--\n')));
+    clipboard.writeText(text);
+    if (options.pasteAfterCopy) pasteIntoPreviousApp();
+    return true;
+  });
   ipcMain.handle('preview:image', (_event, id) => {
     const item = history.find((entry) => entry.id === id);
     return createPreviewWindow(item);
@@ -1035,6 +1371,7 @@ app.whenReady().then(() => {
   ipcMain.handle('preview:copy', (_event, id) => {
     const item = history.find((entry) => entry.id === id);
     if (!item?.imagePath) return false;
+    markInternalClipboardWrite();
     clipboard.write({ image: nativeImage.createFromPath(item.imagePath) });
     return true;
   });
@@ -1045,11 +1382,23 @@ app.whenReady().then(() => {
     if (!files.length) return;
     const iconSource = imageItems.find((item) => item.thumbnailPath || item.imagePath);
     const iconPath = iconSource?.thumbnailPath || iconSource?.imagePath || files[0];
+    const DRAG_ICON_SIZE = 96;
+    let dragIcon = fs.existsSync(iconPath) ? iconPath : files[0];
+    const rawIcon = nativeImage.createFromPath(dragIcon);
+    if (!rawIcon.isEmpty()) {
+      const { width, height } = rawIcon.getSize();
+      const scale = Math.min(1, DRAG_ICON_SIZE / Math.max(width, height));
+      dragIcon = rawIcon.resize({
+        width: Math.round(width * scale),
+        height: Math.round(height * scale)
+      });
+    }
     event.sender.startDrag({
       file: files[0],
       files,
-      icon: fs.existsSync(iconPath) ? iconPath : files[0]
+      icon: dragIcon
     });
+    scheduleHideMainWindow(600, { saveBounds: false });
   });
   ipcMain.handle('preview:close', () => {
     if (previewWindow && !previewWindow.isDestroyed()) previewWindow.close();
@@ -1069,9 +1418,26 @@ app.whenReady().then(() => {
     const item = history.find((entry) => entry.id === id);
     if (!item) return false;
     item.favorite = !item.favorite;
+    if (item.favorite && !item.favoriteCategory) item.favoriteCategory = '默认';
     saveHistory();
     broadcast();
     return item.favorite;
+  });
+  ipcMain.handle('item:favoriteMeta', (_event, id, meta = {}) => {
+    const item = history.find((entry) => entry.id === id);
+    if (!item) return false;
+    const favoriteName = normalizeText(meta.favoriteName || '').slice(0, 80);
+    const favoriteCategory = normalizeText(meta.favoriteCategory || '默认').slice(0, 40) || '默认';
+    item.favorite = true;
+    item.favoriteName = favoriteName;
+    item.favoriteCategory = favoriteCategory;
+    saveHistory();
+    broadcast();
+    return {
+      favorite: item.favorite,
+      favoriteName: item.favoriteName,
+      favoriteCategory: item.favoriteCategory
+    };
   });
   ipcMain.handle('item:pin', (_event, id) => {
     if (pinnedIds.has(id)) pinnedIds.delete(id);
@@ -1082,6 +1448,7 @@ app.whenReady().then(() => {
   });
   ipcMain.handle('ai:copy', (_event, ids, mode = 'markdown') => {
     const output = formatForAI(ids, mode);
+    markInternalClipboardWrite();
     clipboard.writeText(output);
     return output;
   });
@@ -1099,7 +1466,13 @@ app.whenReady().then(() => {
   });
 });
 
-app.on('second-instance', () => {
+app.on('second-instance', (_event, _argv, _cwd, additionalData) => {
+  showMainWindow();
+  // Acknowledge to the second instance that we responded (prevents its timeout exit)
+  return true;
+});
+
+app.on('activate', () => {
   showMainWindow();
 });
 
@@ -1110,5 +1483,6 @@ app.on('window-all-closed', (event) => {
 app.on('before-quit', () => {
   app.isQuitting = true;
   globalShortcut.unregisterAll();
-  clearInterval(pollTimer);
+  clearTimeout(pollTimer);
+  if (copyMonitorProcess) copyMonitorProcess.kill();
 });

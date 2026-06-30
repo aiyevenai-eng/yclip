@@ -1,6 +1,7 @@
 const state = {
   items: [],
   filter: 'all',
+  favoriteCategory: 'all',
   query: '',
   selected: new Set(),
   focusedId: '',
@@ -11,7 +12,6 @@ const state = {
   detailId: null,
   imageFitMode: 'fit',
   groupImageIndex: 0,
-  openMenuId: null,
   contextMenuId: null
 };
 
@@ -23,21 +23,25 @@ let scrollIdleTimer = 0;
 let clickSelectionSnapshot = null;
 
 const filterOrder = ['all', 'text', 'code', 'link', 'image', 'favorite'];
+const MAX_WARMUP_THUMBNAILS = 36;
 
 const els = {
   items: document.querySelector('#items'),
   empty: document.querySelector('#emptyState'),
   search: document.querySelector('#searchInput'),
   clearSearch: document.querySelector('#clearSearch'),
+  sectionTitle: document.querySelector('#sectionTitle'),
+  emptyTitle: document.querySelector('#emptyTitle'),
+  emptyDesc: document.querySelector('#emptyDesc'),
   countText: document.querySelector('#countText'),
   selectedCount: document.querySelector('#selectedCount'),
   selectionBar: document.querySelector('#selectionBar'),
   clearSelection: document.querySelector('#clearSelection'),
+  deleteSelected: document.querySelector('#deleteSelected'),
   status: document.querySelector('#statusText'),
   copyAI: document.querySelector('#copyAI'),
-  copyOne: document.querySelector('#copyOne'),
   contextMenu: document.querySelector('#contextMenu'),
-  pauseBtn: document.querySelector('#pauseBtn'),
+  contextMenuBackdrop: document.querySelector('#contextMenuBackdrop'),
   trashBtn: document.querySelector('#trashBtn'),
   settingsBtn: document.querySelector('#settingsBtn'),
   detailOverlay: document.querySelector('#detailOverlay'),
@@ -55,7 +59,16 @@ const els = {
   launchAtLogin: document.querySelector('#launchAtLogin'),
   defaultView: document.querySelector('#defaultView'),
   settingsHint: document.querySelector('#settingsHint'),
-  settingsSave: document.querySelector('#settingsSave')
+  settingsSave: document.querySelector('#settingsSave'),
+  favoriteCategories: document.querySelector('#favoriteCategories'),
+  favoriteOverlay: document.querySelector('#favoriteOverlay'),
+  favoriteClose: document.querySelector('#favoriteClose'),
+  favoriteName: document.querySelector('#favoriteName'),
+  favoriteCategory: document.querySelector('#favoriteCategory'),
+  newFavoriteCategoryWrap: document.querySelector('#newFavoriteCategoryWrap'),
+  newFavoriteCategory: document.querySelector('#newFavoriteCategory'),
+  newFavoriteCategoryBtn: document.querySelector('#newFavoriteCategoryBtn'),
+  favoriteSave: document.querySelector('#favoriteSave')
 };
 
 function formatTime(value) {
@@ -84,14 +97,25 @@ function visibleItems() {
   const query = state.query.toLowerCase();
   return state.items
     .filter((item) => {
-      if (state.filter === 'favorite') return item.favorite;
+      if (state.filter === 'favorite') {
+        if (!item.favorite) return false;
+        return state.favoriteCategory === 'all' || (item.favoriteCategory || '默认') === state.favoriteCategory;
+      }
       if (state.filter === 'all') return true;
       if (state.filter === 'image') return item.kind === 'image' || item.kind === 'imageGroup';
       return item.kind === state.filter;
     })
     .filter((item) => {
       if (!query) return true;
-      return [item.title, item.text, item.html, item.kind, ...(item.tags || [])].join(' ').toLowerCase().includes(query);
+      return [
+        item.title,
+        item.text,
+        item.html,
+        item.kind,
+        item.favoriteName,
+        item.favoriteCategory,
+        ...(item.tags || [])
+      ].join(' ').toLowerCase().includes(query);
     })
     .sort((a, b) => Number(b.pinned) - Number(a.pinned));
 }
@@ -148,6 +172,7 @@ function moveFocus(offset) {
 
 function setFilter(filter) {
   state.filter = filter;
+  if (filter !== 'favorite') state.favoriteCategory = 'all';
   state.focusedId = '';
   state.keyboardFocusVisible = false;
   closeContextMenu();
@@ -163,13 +188,18 @@ function moveFilter(offset) {
 
 function render() {
   const items = visibleItems();
+  const favoriteTotal = state.items.filter((item) => item.favorite).length;
   ensureFocusedItem(items);
-  els.countText.textContent = `${state.items.length} 记录`;
+  els.countText.textContent = state.filter === 'favorite' ? `${favoriteTotal} 收藏` : `${state.items.length} 记录`;
+  els.sectionTitle.textContent = state.filter === 'favorite' ? '我的收藏' : '最近使用';
+  els.emptyTitle.textContent = state.filter === 'favorite' ? '还没有这个分类的收藏' : '复制任意内容后会出现在这里';
+  els.emptyDesc.textContent = state.filter === 'favorite'
+    ? '点星标会加入收藏；右键收藏项可以命名和设置分类。'
+    : '文本、代码、链接和图片都会被整理成适合 AI 使用的片段。';
   updateSelectionControls();
+  renderFavoriteCategories();
   els.empty.hidden = items.length > 0;
   els.items.hidden = items.length === 0;
-  els.pauseBtn.textContent = state.paused ? '已暂停' : '监听中';
-  els.pauseBtn.classList.toggle('paused', state.paused);
   els.items.classList.toggle('list-view', state.view === 'list');
   els.items.classList.toggle('gallery-view', state.view === 'gallery');
   document.querySelectorAll('.view-mode').forEach((button) => {
@@ -184,6 +214,34 @@ function render() {
     .join('');
 }
 
+function favoriteCategories() {
+  const categories = state.items
+    .filter((item) => item.favorite)
+    .map((item) => item.favoriteCategory || '默认')
+    .filter(Boolean);
+  return [...new Set(categories)].sort((a, b) => a.localeCompare(b, 'zh-CN'));
+}
+
+function renderFavoriteCategories() {
+  const categories = favoriteCategories();
+  if (state.favoriteCategory !== 'all' && !categories.includes(state.favoriteCategory)) {
+    categories.push(state.favoriteCategory);
+    categories.sort((a, b) => a.localeCompare(b, 'zh-CN'));
+  }
+  const show = state.filter === 'favorite' && categories.length > 0;
+  els.favoriteCategories.hidden = !show;
+  if (!show) {
+    els.favoriteCategories.innerHTML = '';
+    return;
+  }
+  els.favoriteCategories.innerHTML = [
+    `<button class="${state.favoriteCategory === 'all' ? 'active' : ''}" data-favorite-category="__all__">全部收藏</button>`,
+    ...categories.map((category) => `
+      <button class="${state.favoriteCategory === category ? 'active' : ''}" data-favorite-category="${escapeHtml(category)}">${escapeHtml(category)}</button>
+    `)
+  ].join('');
+}
+
 function collectThumbnailUrls(items) {
   const urls = [];
   items.forEach((item) => {
@@ -196,8 +254,9 @@ function collectThumbnailUrls(items) {
 }
 
 function warmupThumbnailCache(items) {
+  if (document.hidden) return;
   const token = ++imageWarmupToken;
-  const urls = collectThumbnailUrls(items);
+  const urls = collectThumbnailUrls(items.slice(0, MAX_WARMUP_THUMBNAILS));
   let index = 0;
   const loadNext = (deadline) => {
     while ((deadline ? deadline.timeRemaining() > 2 : true) && token === imageWarmupToken && index < urls.length) {
@@ -228,6 +287,17 @@ function updateSelectionControls() {
   els.selectionBar.hidden = state.selected.size === 0;
 }
 
+async function deleteSelectedItems() {
+  const ids = [...state.selected];
+  if (!ids.length) return;
+  state.selected.clear();
+  updateSelectionControls();
+  await Promise.all(ids.map((id) => window.clipAPI.deleteItem(id)));
+  els.status.textContent = ids.length > 1 ? `已删除 ${ids.length} 条` : '已删除';
+  setTimeout(() => (els.status.textContent = '本地保存，不上传'), 1800);
+  render();
+}
+
 function updateSelectedElement(id) {
   const itemElement = [...els.items.children].find((element) => element.dataset.id === id);
   if (!itemElement) return;
@@ -240,26 +310,26 @@ function updateSelectedElement(id) {
 function updateSelection(id) {
   if (state.selected.has(id)) state.selected.delete(id);
   else state.selected.add(id);
-  state.openMenuId = null;
   updateSelectedElement(id);
   updateSelectionControls();
-  els.items.querySelectorAll('.row-menu.open').forEach((menu) => menu.classList.remove('open'));
 }
 
 function renderGalleryItem(item) {
   const selected = state.selected.has(item.id);
   const focused = state.keyboardFocusVisible && state.focusedId === item.id;
+  const pinned = Boolean(item.pinned);
   const galleryImage = item.thumbnailUrl || item.imageUrl || item.groupImages?.[0]?.thumbnailUrl || item.groupImages?.[0]?.imageUrl;
+  const displayTitle = item.favoriteName || kindLabel(item.kind);
   const preview = galleryImage
     ? `<img loading="lazy" decoding="async" fetchpriority="low" src="${galleryImage}" draggable="true" alt="clipboard image" />`
     : `<p>${escapeHtml(item.text || item.html || '空内容')}</p>`;
   const tags = (item.tags || []).map((tag) => `<span>${escapeHtml(tag)}</span>`).join('');
   return `
-    <article class="clip-card ${selected ? 'selected' : ''} ${focused ? 'focused' : ''}" data-id="${item.id}" data-kind="${item.kind}"${item.kind === 'image' || item.kind === 'imageGroup' ? ' draggable="true"' : ''}>
+    <article class="clip-card ${selected ? 'selected' : ''} ${focused ? 'focused' : ''} ${pinned ? 'pinned' : ''}" data-id="${item.id}" data-kind="${item.kind}"${item.kind === 'image' || item.kind === 'imageGroup' ? ' draggable="true"' : ''}>
       <div class="card-top">
         <button class="check ${selected ? 'on' : ''}" data-action="select" title="选择">✓</button>
         <div>
-          <strong>${kindLabel(item.kind)}</strong>
+          <strong>${escapeHtml(displayTitle)}</strong>
           <time>${formatTime(item.createdAt)}</time>
         </div>
         <button class="star ${item.favorite ? 'on' : ''}" data-action="favorite" title="收藏">★</button>
@@ -279,6 +349,7 @@ function renderGalleryItem(item) {
 function renderListItem(item) {
   const selected = state.selected.has(item.id);
   const focused = state.keyboardFocusVisible && state.focusedId === item.id;
+  const pinned = Boolean(item.pinned);
   const rowImage = item.thumbnailUrl || item.imageUrl || item.groupImages?.[0]?.thumbnailUrl || item.groupImages?.[0]?.imageUrl;
   const imageStack = item.kind === 'imageGroup' && item.groupImages?.length
     ? `<div class="image-stack">${item.groupImages.slice(0, 3).map((imageItem) => `<img loading="lazy" decoding="async" fetchpriority="low" src="${imageItem.thumbnailUrl || imageItem.imageUrl}" draggable="true" alt="clipboard image" />`).join('')}</div>`
@@ -288,19 +359,22 @@ function renderListItem(item) {
     : `<div class="list-kind">${kindLabel(item.kind).slice(0, 1)}</div>`);
   const rawText = item.groupText || item.text || item.html || (rowImage ? '图片' : '空内容');
   const text = escapeHtml(rawText);
+  const favoriteName = item.favoriteName ? escapeHtml(item.favoriteName) : '';
+  const favoriteCategory = item.favorite && item.favoriteCategory ? escapeHtml(item.favoriteCategory) : '';
+  const favoriteCategoryPill = favoriteCategory ? `<span class="favorite-category-pill">${favoriteCategory}</span>` : '';
   const meta = [kindLabel(item.kind), ...(item.tags || []).filter((tag) => tag !== item.kind)].filter(Boolean).join(' · ');
   const imageSizeText = item.imageSize?.width && item.imageSize?.height ? `${item.imageSize.width} x ${item.imageSize.height}` : '尺寸未知';
   const imageGroupText = item.groupImages?.length ? `${item.groupImages.length} 张图片` : '组合图片';
   const mainContent =
     item.kind === 'imageGroup'
-      ? `<div class="image-row-info"><strong>组合图片</strong><span>${escapeHtml(imageGroupText)}</span></div>`
+      ? `<div class="image-row-info"><strong>${favoriteName || '组合图片'}</strong><span>${escapeHtml(imageGroupText)}</span>${favoriteCategoryPill}</div>`
       : item.kind === 'group'
       ? renderGroupPreview(item)
       : item.kind === 'image'
-        ? `<div class="image-row-info"><strong>图片</strong><span>${escapeHtml(imageSizeText)}</span></div>`
-        : `<p>${text}</p><div class="row-meta"><span>${escapeHtml(meta || '剪贴板')}</span></div>`;
+        ? `<div class="image-row-info"><strong>${favoriteName || '图片'}</strong><span>${escapeHtml(imageSizeText)}</span>${favoriteCategoryPill}</div>`
+        : `<p>${favoriteName || text}</p><div class="row-meta"><span>${escapeHtml(meta || '剪贴板')}</span>${favoriteCategoryPill}</div>`;
   return `
-    <article class="clip-row ${selected ? 'selected' : ''} ${focused ? 'focused' : ''}" data-id="${item.id}" data-kind="${item.kind}"${item.kind === 'image' || item.kind === 'imageGroup' ? ' draggable="true"' : ''}>
+    <article class="clip-row ${selected ? 'selected' : ''} ${focused ? 'focused' : ''} ${pinned ? 'pinned' : ''}" data-id="${item.id}" data-kind="${item.kind}"${item.kind === 'image' || item.kind === 'imageGroup' ? ' draggable="true"' : ''}>
       <button class="check ${selected ? 'on' : ''}" data-action="select" title="选择">✓</button>
       <time>${formatTime(item.createdAt)}</time>
       <div class="row-thumb">${image}</div>
@@ -309,10 +383,6 @@ function renderListItem(item) {
         <button class="icon-action" data-action="copy" title="复制回系统剪贴板">⧉</button>
         <button class="icon-action star ${item.favorite ? 'on' : ''}" data-action="favorite" title="收藏">★</button>
         <button class="more-btn" data-action="menu" title="更多">…</button>
-        <div class="row-menu ${state.openMenuId === item.id ? 'open' : ''}">
-          <button data-action="pin">${item.pinned ? '取消固定' : '固定'}</button>
-          <button data-action="delete">删除</button>
-        </div>
       </div>
     </article>
   `;
@@ -327,10 +397,13 @@ function renderGroupPreview(item) {
   const count = item.groupCount || allBlocks.length || 0;
   const more = count > blocks.length ? `<em>+ ${count - blocks.length} 条</em>` : '';
   const rows = blocks.map((block) => `<span>${escapeHtml(block)}</span>`).join('');
+  const title = item.favoriteName || `组合 · ${count} 条内容`;
+  const category = item.favorite && item.favoriteCategory ? `<em>${escapeHtml(item.favoriteCategory)}</em>` : '';
   return `
     <div class="group-preview">
-      <strong>组合 · ${count} 条内容</strong>
+      <strong>${escapeHtml(title)}</strong>
       <div>${rows || '<span>空组合</span>'}${more}</div>
+      ${category}
     </div>
   `;
 }
@@ -350,7 +423,7 @@ function setItems(items) {
   state.selected = new Set([...state.selected].filter((id) => ids.has(id)));
   if (state.detailId && !ids.has(state.detailId)) closeDetail();
   render();
-  warmupThumbnailCache(items);
+  warmupThumbnailCache(visibleItems());
 }
 
 function findItem(id) {
@@ -429,6 +502,7 @@ function closeContextMenu() {
   state.contextMenuId = null;
   els.contextMenu.hidden = true;
   els.contextMenu.innerHTML = '';
+  els.contextMenuBackdrop.hidden = true;
 }
 
 function openContextMenu(id, x, y) {
@@ -446,18 +520,19 @@ function openContextMenu(id, x, y) {
     : '';
 
   state.contextMenuId = id;
-  state.openMenuId = null;
   els.contextMenu.innerHTML = `
     ${multiItems}
     <button data-action="view">查看</button>
     <button data-action="copy">复制</button>
     <button data-action="copy-paste">复制并粘贴</button>
     <button data-action="favorite">${favoriteLabel}</button>
+    <button data-action="edit-favorite">${item.favorite ? '编辑收藏' : '收藏并命名'}</button>
     <button data-action="pin">${pinLabel}</button>
     <div class="context-separator"></div>
     <button class="danger" data-action="delete">删除</button>
   `;
   els.contextMenu.hidden = false;
+  els.contextMenuBackdrop.hidden = false;
   els.contextMenu.style.left = `${x}px`;
   els.contextMenu.style.top = `${y}px`;
 
@@ -475,11 +550,12 @@ async function runContextAction(action, id) {
   if (!id) return;
   if (action === 'copy-selection' || action === 'paste-selection') {
     const ids = [...state.selected];
+    requestImmediateHide();
     state.selected.clear();
     updateSelectionControls();
     render();
     const result = await window.clipAPI.copyGroup(ids, {
-      hideAfterCopy: action === 'paste-selection',
+      hideAfterCopy: true,
       pasteAfterCopy: action === 'paste-selection'
     });
     if (result) {
@@ -493,9 +569,30 @@ async function runContextAction(action, id) {
     return;
   }
   if (action === 'view') openDetail(id);
-  if (action === 'copy') await window.clipAPI.copyItem(id);
-  if (action === 'copy-paste') await window.clipAPI.copyItem(id, { hideAfterCopy: true, pasteAfterCopy: true });
-  if (action === 'favorite') await window.clipAPI.favoriteItem(id);
+  if (action === 'copy') {
+    const highlighted = getHighlightedText();
+    if (highlighted) {
+      await navigator.clipboard.writeText(highlighted);
+      await window.clipAPI.hideWindow();
+    } else {
+      requestImmediateHide();
+      await window.clipAPI.copyItem(id, { hideAfterCopy: true, pasteAfterCopy: false });
+    }
+  }
+  if (action === 'copy-paste') {
+    const highlighted = getHighlightedText();
+    if (highlighted) await window.clipAPI.pasteSelection(highlighted, { hideAfterCopy: true, pasteAfterCopy: true });
+    else {
+      requestImmediateHide();
+      await window.clipAPI.copyItem(id, { hideAfterCopy: true, pasteAfterCopy: true });
+    }
+  }
+  if (action === 'favorite') {
+    const isFavorite = await window.clipAPI.favoriteItem(id);
+    els.status.textContent = isFavorite ? '已收藏，可在顶部“收藏”里查看' : '已取消收藏';
+    setTimeout(() => (els.status.textContent = '本地保存，不上传'), 1800);
+  }
+  if (action === 'edit-favorite') openFavoriteEditor(id);
   if (action === 'pin') await window.clipAPI.pinItem(id);
   if (action === 'delete') {
     await window.clipAPI.deleteItem(id);
@@ -509,9 +606,32 @@ async function runContextAction(action, id) {
   }
 }
 
+function getHighlightedText() {
+  const selection = window.getSelection();
+  if (!selection || selection.isCollapsed) return '';
+  const node = selection.anchorNode;
+  if (!node) return '';
+  if (els.items.contains(node) || els.detailBody.contains(node)) return selection.toString();
+  return '';
+}
+
+function hideAfterNativeSelectionCopy() {
+  if (!getHighlightedText()) return;
+  setTimeout(() => {
+    window.clipAPI.hideWindow();
+  }, 0);
+}
+
+function requestImmediateHide() {
+  try {
+    window.clipAPI.hideWindow();
+  } catch {}
+}
+
 async function copySelectedToClipboard() {
   const ids = state.selected.size ? [...state.selected] : [state.focusedId || visibleItems()[0]?.id].filter(Boolean);
   if (!ids.length) return;
+  requestImmediateHide();
   state.selected.clear();
   updateSelectionControls();
   render();
@@ -573,6 +693,67 @@ async function openSettings() {
 
 function closeSettings() {
   els.settingsOverlay.hidden = true;
+}
+
+function openFavoriteEditor(id) {
+  const item = findItem(id);
+  if (!item) return;
+  const categories = ['默认', ...favoriteCategories().filter((category) => category !== '默认')];
+  const currentCategory = item.favoriteCategory || '默认';
+  els.favoriteOverlay.dataset.id = id;
+  els.favoriteName.value = item.favoriteName || '';
+  els.favoriteCategory.innerHTML = categories
+    .map((category) => `<option value="${escapeHtml(category)}">${escapeHtml(category)}</option>`)
+    .join('');
+  els.favoriteCategory.value = categories.includes(currentCategory) ? currentCategory : '默认';
+  els.newFavoriteCategoryWrap.hidden = true;
+  els.newFavoriteCategory.value = '';
+  els.newFavoriteCategoryBtn.textContent = '+ 新建分类';
+  els.favoriteOverlay.hidden = false;
+  requestAnimationFrame(() => {
+    els.favoriteName.focus();
+    els.favoriteName.select();
+  });
+}
+
+function closeFavoriteEditor() {
+  els.favoriteOverlay.hidden = true;
+  els.favoriteOverlay.dataset.id = '';
+  els.newFavoriteCategoryWrap.hidden = true;
+  els.newFavoriteCategory.value = '';
+}
+
+function applyFavoriteMetaLocally(id, favoriteName, favoriteCategory) {
+  const item = findItem(id);
+  if (!item) return;
+  item.favorite = true;
+  item.favoriteName = favoriteName;
+  item.favoriteCategory = favoriteCategory || '默认';
+}
+
+async function saveFavoriteEditor() {
+  const id = els.favoriteOverlay.dataset.id;
+  if (!id) return;
+  const favoriteName = els.favoriteName.value.trim();
+  const favoriteCategory = els.newFavoriteCategoryWrap.hidden
+    ? (els.favoriteCategory.value || '默认')
+    : (els.newFavoriteCategory.value.trim() || els.favoriteCategory.value || '默认');
+  applyFavoriteMetaLocally(id, favoriteName, favoriteCategory);
+  state.filter = 'favorite';
+  state.favoriteCategory = favoriteCategory;
+  state.focusedId = id;
+  state.keyboardFocusVisible = false;
+  closeFavoriteEditor();
+  els.status.textContent = '收藏已更新';
+  setTimeout(() => (els.status.textContent = '本地保存，不上传'), 1600);
+  render();
+  await window.clipAPI.updateFavorite(id, { favoriteName, favoriteCategory });
+  const latestItems = await window.clipAPI.getHistory();
+  state.filter = 'favorite';
+  state.favoriteCategory = favoriteCategory;
+  state.focusedId = id;
+  state.keyboardFocusVisible = false;
+  setItems(latestItems);
 }
 
 function updateTrashButton(count = 0) {
@@ -793,6 +974,15 @@ document.querySelectorAll('.filter').forEach((button) => {
   });
 });
 
+els.favoriteCategories.addEventListener('click', (event) => {
+  const button = event.target.closest('[data-favorite-category]');
+  if (!button) return;
+  state.favoriteCategory = button.dataset.favoriteCategory === '__all__' ? 'all' : button.dataset.favoriteCategory || 'all';
+  state.focusedId = '';
+  state.keyboardFocusVisible = false;
+  render();
+});
+
 document.querySelectorAll('.view-mode').forEach((button) => {
   button.addEventListener('click', () => {
     state.view = button.dataset.view;
@@ -829,6 +1019,7 @@ els.items.addEventListener('click', async (event) => {
       event.preventDefault();
       return;
     }
+    if (getHighlightedText()) return;
     rememberClickSelection(id);
     updateSelection(id);
     return;
@@ -840,16 +1031,32 @@ els.items.addEventListener('click', async (event) => {
     return;
   }
   if (action === 'menu') {
-    state.openMenuId = state.openMenuId === id ? null : id;
+    event.stopPropagation();
+    const rect = button.getBoundingClientRect();
+    openContextMenu(id, rect.right - 168, rect.bottom + 4);
+    return;
+  }
+  const highlighted = action === 'copy' ? getHighlightedText() : '';
+  if (highlighted) {
+    await navigator.clipboard.writeText(highlighted);
+    await window.clipAPI.hideWindow();
+    els.status.textContent = '已复制选中内容';
+    setTimeout(() => (els.status.textContent = '本地保存，不上传'), 1800);
     render();
     return;
   }
-  if (action === 'copy') await window.clipAPI.copyItem(id);
+  if (action === 'copy') {
+    requestImmediateHide();
+    await window.clipAPI.copyItem(id, { hideAfterCopy: true, pasteAfterCopy: false });
+  }
   if (action === 'view') openDetail(id);
-  if (action === 'favorite') await window.clipAPI.favoriteItem(id);
+  if (action === 'favorite') {
+    const isFavorite = await window.clipAPI.favoriteItem(id);
+    els.status.textContent = isFavorite ? '已收藏，可在顶部“收藏”里查看' : '已取消收藏';
+    setTimeout(() => (els.status.textContent = '本地保存，不上传'), 1800);
+  }
   if (action === 'pin') await window.clipAPI.pinItem(id);
   if (action === 'delete') await window.clipAPI.deleteItem(id);
-  state.openMenuId = null;
   render();
 });
 
@@ -902,6 +1109,12 @@ els.items.addEventListener('dragstart', (event) => {
     : [card.dataset.id];
   if (!imageIds.length) return;
   window.clipAPI.startImageDrag(imageIds);
+  setTimeout(() => {
+    state.selected.clear();
+    closeContextMenu();
+    updateSelectionControls();
+    render();
+  }, 600);
 });
 
 els.items.addEventListener('dblclick', (event) => {
@@ -919,14 +1132,16 @@ document.addEventListener('click', (event) => {
     hideKeyboardFocus();
   }
   if (!els.contextMenu.hidden && !event.target.closest('.context-menu')) closeContextMenu();
-  if (!state.openMenuId) return;
-  if (event.target.closest('.row-actions, .row-menu')) return;
-  state.openMenuId = null;
-  render();
 });
+
+document.addEventListener('copy', hideAfterNativeSelectionCopy);
 
 els.contextMenu.addEventListener('pointerdown', (event) => {
   event.stopPropagation();
+});
+
+els.contextMenuBackdrop.addEventListener('pointerdown', () => {
+  closeContextMenu();
 });
 
 els.contextMenu.addEventListener('click', async (event) => {
@@ -943,18 +1158,8 @@ els.copyAI.addEventListener('click', async () => {
   await copySelectedToClipboard();
 });
 
-els.copyOne.addEventListener('click', async () => {
-  const id = [...state.selected][0] || visibleItems()[0]?.id;
-  if (!id) return;
-  await window.clipAPI.copyItem(id);
-  els.status.textContent = '已复制回系统剪贴板';
-  setTimeout(() => (els.status.textContent = '本地保存，不上传'), 1800);
-});
-
-els.pauseBtn.addEventListener('click', async () => {
-  state.paused = !state.paused;
-  await window.clipAPI.pauseCapture(state.paused);
-  render();
+els.deleteSelected.addEventListener('click', async () => {
+  await deleteSelectedItems();
 });
 
 els.trashBtn.addEventListener('click', async () => {
@@ -977,6 +1182,38 @@ els.settingsClose.addEventListener('click', closeSettings);
 
 els.settingsOverlay.addEventListener('click', (event) => {
   if (event.target === els.settingsOverlay) closeSettings();
+});
+
+els.favoriteClose.addEventListener('click', closeFavoriteEditor);
+
+els.favoriteOverlay.addEventListener('click', (event) => {
+  if (event.target === els.favoriteOverlay) closeFavoriteEditor();
+});
+
+els.newFavoriteCategoryBtn.addEventListener('click', () => {
+  const willShow = els.newFavoriteCategoryWrap.hidden;
+  els.newFavoriteCategoryWrap.hidden = !willShow;
+  els.newFavoriteCategoryBtn.textContent = willShow ? '取消新建' : '+ 新建分类';
+  if (willShow) {
+    requestAnimationFrame(() => {
+      els.newFavoriteCategory.focus();
+      els.newFavoriteCategory.select();
+    });
+  }
+});
+
+els.favoriteSave.addEventListener('click', saveFavoriteEditor);
+
+els.favoriteName.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') saveFavoriteEditor();
+});
+
+els.favoriteCategory.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') saveFavoriteEditor();
+});
+
+els.newFavoriteCategory.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') saveFavoriteEditor();
 });
 
 els.settingsSave.addEventListener('click', async () => {
@@ -1038,8 +1275,18 @@ els.detailBody.addEventListener('dblclick', (event) => {
 
 els.detailCopy.addEventListener('click', async () => {
   if (!state.detailId) return;
-  await window.clipAPI.copyItem(state.detailId);
-  els.status.textContent = '详情内容已复制';
+  const selection = window.getSelection();
+  const selectedText = selection && !selection.isCollapsed && els.detailBody.contains(selection.anchorNode)
+    ? selection.toString()
+    : '';
+  if (selectedText) {
+    await navigator.clipboard.writeText(selectedText);
+    els.status.textContent = '已复制选中内容';
+  } else {
+    await window.clipAPI.copyItem(state.detailId, { hideAfterCopy: false, pasteAfterCopy: false });
+    els.status.textContent = '详情内容已复制';
+  }
+  await window.clipAPI.hideWindow();
   setTimeout(() => (els.status.textContent = '本地保存，不上传'), 1800);
 });
 
@@ -1070,6 +1317,10 @@ document.addEventListener('keydown', (event) => {
   }
   if (!els.settingsOverlay.hidden) {
     if (event.key === 'Escape') closeSettings();
+    return;
+  }
+  if (!els.favoriteOverlay.hidden) {
+    if (event.key === 'Escape') closeFavoriteEditor();
     return;
   }
   if (!isTyping && event.key === 'ArrowLeft') {
@@ -1110,6 +1361,10 @@ document.addEventListener('keydown', (event) => {
     (event.metaKey || event.ctrlKey);
 
   if (wantsGroupCopy) {
+    if (getHighlightedText()) {
+      setTimeout(() => window.clipAPI.hideWindow(), 0);
+      return;
+    }
     event.preventDefault();
     copySelectedToClipboard();
     return;
@@ -1119,6 +1374,11 @@ document.addEventListener('keydown', (event) => {
     closeContextMenu();
     window.clipAPI.hideWindow();
   }
+});
+
+document.addEventListener('visibilitychange', () => {
+  imageWarmupToken += 1;
+  if (!document.hidden) warmupThumbnailCache(visibleItems());
 });
 
 window.clipAPI.onHistoryChanged(setItems);
