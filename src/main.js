@@ -7,8 +7,13 @@ const { execFile, execFileSync, spawn } = require('child_process');
 const { pathToFileURL } = require('url');
 
 const MAX_ITEMS = 1000;
-const POLL_MS = 650;
-const HIDDEN_POLL_MS = 400;
+// Clipboard contents can be very expensive to materialize in Electron (a large
+// screenshot becomes a full RGBA bitmap).  The native helper tells us when the
+// NSPasteboard changeCount changes, so these timers are only fallbacks.
+const POLL_MS = 1500;
+const HIDDEN_POLL_MS = 3000;
+const MONITOR_HEALTH_POLL_MS = 30000;
+const CLIPBOARD_CHANGE_DEBOUNCE_MS = 60;
 const COPY_WINDOW_POLL_MS = 250;
 const MIN_WINDOW_WIDTH = 640;
 const MIN_WINDOW_HEIGHT = 600;
@@ -38,6 +43,7 @@ let pendingHistoryBroadcast = false;
 let copyMonitorProcess;
 let copyMonitorReady = false;
 let copyMonitorUnavailable = false;
+let clipboardChangePending = true;
 
 let internalClipboardWriteUntil = 0;
 let previousAppBundleId = '';
@@ -619,12 +625,12 @@ function dataUrlToBuffer(dataUrl) {
   return match ? Buffer.from(match[1], 'base64') : null;
 }
 
-function writeImageAssets(signature, image) {
+function writeImageAssets(signature, image, pngBuffer = null) {
   fs.mkdirSync(assetsDir(), { recursive: true });
   const imagePath = path.join(assetsDir(), `${signature}.png`);
   const thumbnailPath = path.join(assetsDir(), `${signature}-thumb.png`);
   const imageWidth = image.getSize().width;
-  fs.writeFileSync(imagePath, image.toPNG());
+  fs.writeFileSync(imagePath, pngBuffer || image.toPNG());
   fs.writeFileSync(thumbnailPath, image.resize({ width: Math.min(THUMBNAIL_MAX_WIDTH, imageWidth), quality: 'best' }).toPNG());
   return { imagePath, thumbnailPath };
 }
@@ -1199,6 +1205,11 @@ function startCopyMonitor() {
       if (!value) return;
       if (value === 'READY') copyMonitorReady = true;
 
+      if (value === 'CLIPBOARD_CHANGED') {
+        clipboardChangePending = true;
+        scheduleClipboardPoll(CLIPBOARD_CHANGE_DEBOUNCE_MS);
+      }
+
       if (value === 'UNAVAILABLE') {
         copyMonitorReady = false;
         copyMonitorUnavailable = true;
@@ -1426,12 +1437,20 @@ function readClipboardItem() {
   if (!text && !html && !hasImage) return null;
 
   const imageSize = hasImage ? image.getSize() : null;
-  const quickCheck = `${text}||${html.length}||${hasImage ? `${imageSize.width}x${imageSize.height}:${quickImageFingerprint(image)}` : ''}`;
+  const imagePng = hasImage ? image.toPNG() : null;
+  const imageFingerprint = imagePng ? hash(imagePng) : '';
+  const quickCheck = `${text}||${html.length}||${imageFingerprint}`;
   if (quickCheck === lastPollQuickCheck) return null;
   lastPollQuickCheck = quickCheck;
-  const signature = hash([text, html, hasImage ? image.toDataURL() : ''].join('\n--clip--\n'));
+  const signatureHash = crypto.createHash('sha256');
+  signatureHash.update(text);
+  signatureHash.update('\n--clip--\n');
+  signatureHash.update(html);
+  signatureHash.update('\n--clip--\n');
+  if (imagePng) signatureHash.update(imagePng);
+  const signature = signatureHash.digest('hex');
   if (signature === lastSignature) return null;
-  const imageAssets = hasImage ? writeImageAssets(signature, image) : {};
+  const imageAssets = hasImage ? writeImageAssets(signature, image, imagePng) : {};
   const kind = detectKind(text, html, image);
 
   return {
@@ -1501,6 +1520,7 @@ function addItem(item) {
 
 function nextClipboardPollDelay() {
   if (copyWindowStartTime && Date.now() - copyWindowStartTime < USER_COPY_WINDOW_MS) return COPY_WINDOW_POLL_MS;
+  if (copyMonitorReady) return MONITOR_HEALTH_POLL_MS;
   if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()) return POLL_MS;
   return HIDDEN_POLL_MS;
 }
@@ -1516,6 +1536,11 @@ function scheduleClipboardPoll(delay = nextClipboardPollDelay()) {
 }
 
 function pollClipboard() {
+  const inCopyWindow = copyWindowStartTime && Date.now() - copyWindowStartTime < USER_COPY_WINDOW_MS;
+  // With the native monitor active, a timer wake is only a health check.  Do
+  // not touch NSPasteboard unless its changeCount actually moved.
+  if (copyMonitorReady && !clipboardChangePending && !inCopyWindow) return;
+  clipboardChangePending = false;
   const item = readClipboardItem();
   if (!item) return;
   // Images are never produced by voice IME — always capture them regardless of gesture state
