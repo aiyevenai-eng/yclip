@@ -486,7 +486,19 @@ async function readRemoteFavorites() {
   const gistId = decryptSecret(settings.favoriteSync?.gistId);
   if (!gistId) return null;
   const gist = await githubGistRequest('GET', `/gists/${gistId}`);
-  const content = gist?.files?.[FAVORITES_SYNC_FILE]?.content;
+  const file = gist?.files?.[FAVORITES_SYNC_FILE];
+  if (!file) return null;
+  let content = file.content;
+  if (file.truncated && file.raw_url) {
+    const token = decryptSecret(settings.favoriteSync?.token);
+    const response = await fetch(file.raw_url, {
+      headers: token ? { Authorization: `Bearer ${token}` } : undefined
+    }).catch((error) => {
+      throw new Error(`无法连接 GitHub：${describeError(error)}`);
+    });
+    if (!response.ok) throw new Error(`GitHub 同步失败：${response.status} 无法读取完整收藏数据`);
+    content = await response.text();
+  }
   if (!content) return null;
   return JSON.parse(content);
 }
