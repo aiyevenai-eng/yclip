@@ -1,9 +1,8 @@
-const { app, BrowserWindow, clipboard, globalShortcut, ipcMain, Menu, nativeImage, safeStorage, screen, shell, Tray } = require('electron');
+const { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, Menu, nativeImage, safeStorage, screen, shell, Tray } = require('electron');
 if (process.platform === 'darwin') app.setActivationPolicy('accessory');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const http = require('http');
 const { execFile, execFileSync, spawn } = require('child_process');
 const { pathToFileURL } = require('url');
 
@@ -19,9 +18,7 @@ const FALLBACK_SHORTCUTS = ['Alt+Space', 'CommandOrControl+Shift+V'];
 const DEFAULT_SHORTCUT_KEYS = new Set(FALLBACK_SHORTCUTS.map(canonicalShortcutForComparison));
 const FAVORITES_SYNC_FILE = 'yclip-favorites.json';
 const WINDOW_LAYOUT_VERSION = 2;
-const GITHUB_OAUTH_CALLBACK_PORT = 47832;
-const GITHUB_OAUTH_CALLBACK_PATH = '/oauth/github';
-const GITHUB_OAUTH_CALLBACK_URL = `http://127.0.0.1:${GITHUB_OAUTH_CALLBACK_PORT}${GITHUB_OAUTH_CALLBACK_PATH}`;
+const GITHUB_DEVICE_CODE_SCOPE = 'gist';
 
 let mainWindow;
 const previewWindows = new Set();
@@ -374,86 +371,49 @@ function githubLoginAvailable() {
   return Boolean(githubOAuthClientId() || githubCliToken());
 }
 
-function base64Url(value) {
-  return Buffer.from(value)
-    .toString('base64')
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=+$/g, '');
-}
-
-function randomOAuthValue(bytes = 32) {
-  return base64Url(crypto.randomBytes(bytes));
-}
-
-function pkceChallenge(verifier) {
-  return base64Url(crypto.createHash('sha256').update(verifier).digest());
-}
-
-function waitForOAuthCallback(expectedState) {
-  return new Promise((resolve, reject) => {
-    let timeout = null;
-    const finish = (callback) => {
-      if (timeout) clearTimeout(timeout);
-      server.close(() => {});
-      callback();
-    };
-    const server = http.createServer((request, response) => {
-      const url = new URL(request.url, GITHUB_OAUTH_CALLBACK_URL);
-      if (url.pathname !== GITHUB_OAUTH_CALLBACK_PATH) {
-        response.writeHead(404);
-        response.end('Not found');
-        return;
-      }
-
-      const code = url.searchParams.get('code');
-      const state = url.searchParams.get('state');
-      const error = url.searchParams.get('error_description') || url.searchParams.get('error');
-      response.writeHead(error ? 400 : 200, { 'Content-Type': 'text/html; charset=utf-8' });
-      response.end(error
-        ? '<html><body>GitHub login failed. You can close this window.</body></html>'
-        : '<html><body>GitHub login complete. You can return to yclip.</body></html>');
-
-      if (error) {
-        finish(() => reject(new Error(error)));
-        return;
-      }
-      if (!code || state !== expectedState) {
-        finish(() => reject(new Error('GitHub 登录校验失败')));
-        return;
-      }
-      finish(() => resolve(code));
-    });
-
-    server.once('error', reject);
-    server.listen(GITHUB_OAUTH_CALLBACK_PORT, '127.0.0.1');
-    timeout = setTimeout(() => {
-      server.close(() => {});
-      reject(new Error('GitHub 登录超时'));
-    }, 180000);
-  });
-}
-
-async function exchangeGitHubCode(code, verifier) {
-  const response = await fetch('https://github.com/login/oauth/access_token', {
+async function requestGitHubDeviceCode(clientId) {
+  const response = await fetch('https://github.com/login/device/code', {
     method: 'POST',
     headers: {
       Accept: 'application/json',
       'Content-Type': 'application/json'
     },
-    body: JSON.stringify({
-      client_id: githubOAuthClientId(),
-      code,
-      redirect_uri: GITHUB_OAUTH_CALLBACK_URL,
-      code_verifier: verifier
-    })
+    body: JSON.stringify({ client_id: clientId, scope: GITHUB_DEVICE_CODE_SCOPE })
   });
   const payload = await response.json().catch(() => ({}));
   if (!response.ok || payload.error) {
+    throw new Error(payload.error_description || payload.error || 'GitHub 登录初始化失败');
+  }
+  return payload;
+}
+
+async function pollGitHubDeviceToken(clientId, deviceCode, intervalSeconds) {
+  let interval = Math.max(5, Number(intervalSeconds) || 5);
+  const deadline = Date.now() + 15 * 60 * 1000;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, interval * 1000));
+    const response = await fetch('https://github.com/login/oauth/access_token', {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        client_id: clientId,
+        device_code: deviceCode,
+        grant_type: 'urn:ietf:params:oauth:grant-type:device_code'
+      })
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (payload.access_token) return payload.access_token;
+    if (payload.error === 'authorization_pending') continue;
+    if (payload.error === 'slow_down') {
+      interval = Number(payload.interval) || interval + 5;
+      continue;
+    }
     throw new Error(payload.error_description || payload.error || 'GitHub 登录失败');
   }
-  if (!payload.access_token) throw new Error('GitHub 没有返回登录凭证');
-  return payload.access_token;
+  throw new Error('GitHub 登录超时');
 }
 
 async function loginGitHubForFavorites() {
@@ -476,21 +436,17 @@ async function loginGitHubForFavorites() {
       return { ok: true, settings: publicSettings(), message: '已登录 GitHub' };
     }
 
-    const state = randomOAuthValue();
-    const verifier = randomOAuthValue(48);
-    const params = new URLSearchParams({
-      client_id: clientId,
-      redirect_uri: GITHUB_OAUTH_CALLBACK_URL,
-      scope: 'gist',
-      state,
-      code_challenge: pkceChallenge(verifier),
-      code_challenge_method: 'S256',
-      allow_signup: 'true'
-    });
-    const callbackPromise = waitForOAuthCallback(state);
-    await shell.openExternal(`https://github.com/login/oauth/authorize?${params.toString()}`);
-    const code = await callbackPromise;
-    const token = await exchangeGitHubCode(code, verifier);
+    const device = await requestGitHubDeviceCode(clientId);
+    if (!device.verification_uri_complete) {
+      await dialog.showMessageBox({
+        type: 'info',
+        title: 'GitHub 登录',
+        message: `打开的网页需要输入这个验证码：${device.user_code}`,
+        buttons: ['继续']
+      });
+    }
+    await shell.openExternal(device.verification_uri_complete || device.verification_uri);
+    const token = await pollGitHubDeviceToken(clientId, device.device_code, device.interval);
     settings.favoriteSync.enabled = true;
     settings.favoriteSync.token = encryptSecret(token);
     settings.favoriteSync.status = 'syncing';
