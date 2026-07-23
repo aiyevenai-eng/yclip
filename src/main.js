@@ -319,19 +319,30 @@ function mergeFavoritePayload(payload) {
   return changed;
 }
 
+function describeError(error) {
+  const cause = error?.cause?.message || error?.cause?.code || '';
+  const base = error?.message || '未知错误';
+  return cause && !base.includes(cause) ? `${base}（${cause}）` : base;
+}
+
 async function githubGistRequest(method, endpoint, body) {
   const token = decryptSecret(settings.favoriteSync?.token);
   if (!token) throw new Error('还没有登录 GitHub');
-  const response = await fetch(`https://api.github.com${endpoint}`, {
-    method,
-    headers: {
-      Accept: 'application/vnd.github+json',
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-      'X-GitHub-Api-Version': '2022-11-28'
-    },
-    body: body ? JSON.stringify(body) : undefined
-  });
+  let response;
+  try {
+    response = await fetch(`https://api.github.com${endpoint}`, {
+      method,
+      headers: {
+        Accept: 'application/vnd.github+json',
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        'X-GitHub-Api-Version': '2022-11-28'
+      },
+      body: body ? JSON.stringify(body) : undefined
+    });
+  } catch (error) {
+    throw new Error(`无法连接 GitHub：${describeError(error)}`);
+  }
   if (!response.ok) {
     const message = await response.text().catch(() => '');
     throw new Error(`GitHub 同步失败：${response.status} ${message.slice(0, 120)}`);
@@ -456,7 +467,7 @@ async function loginGitHubForFavorites() {
     return { ok: true, settings: publicSettings(), message: '已登录 GitHub' };
   } catch (error) {
     settings.favoriteSync.status = 'error';
-    settings.favoriteSync.lastError = error?.message || '登录失败';
+    settings.favoriteSync.lastError = error ? describeError(error) : '登录失败';
     saveSettings();
     throw error;
   } finally {
@@ -542,7 +553,7 @@ async function syncFavoritesNow({ broadcastAfter = true } = {}) {
     };
   } catch (error) {
     settings.favoriteSync.status = 'error';
-    settings.favoriteSync.lastError = error?.message || '同步失败';
+    settings.favoriteSync.lastError = error ? describeError(error) : '同步失败';
     saveSettings();
     broadcastSyncStatus();
     throw error;
