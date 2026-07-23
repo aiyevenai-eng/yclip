@@ -1,22 +1,30 @@
-const { app, BrowserWindow, clipboard, globalShortcut, ipcMain, Menu, nativeImage, screen, Tray } = require('electron');
+const { app, BrowserWindow, clipboard, globalShortcut, ipcMain, Menu, nativeImage, safeStorage, screen, shell, Tray } = require('electron');
+if (process.platform === 'darwin') app.setActivationPolicy('accessory');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { execFile, spawn } = require('child_process');
+const http = require('http');
+const { execFile, execFileSync, spawn } = require('child_process');
 const { pathToFileURL } = require('url');
 
 const MAX_ITEMS = 1000;
 const POLL_MS = 650;
-const HIDDEN_POLL_MS = 2500;
+const HIDDEN_POLL_MS = 400;
 const COPY_WINDOW_POLL_MS = 250;
 const MIN_WINDOW_WIDTH = 640;
-const MIN_WINDOW_HEIGHT = 620;
+const MIN_WINDOW_HEIGHT = 600;
 const THUMBNAIL_MAX_WIDTH = 640;
 const THUMBNAIL_MIN_WIDTH = 480;
 const FALLBACK_SHORTCUTS = ['Alt+Space', 'CommandOrControl+Shift+V'];
+const DEFAULT_SHORTCUT_KEYS = new Set(FALLBACK_SHORTCUTS.map(canonicalShortcutForComparison));
+const FAVORITES_SYNC_FILE = 'yclip-favorites.json';
+const WINDOW_LAYOUT_VERSION = 2;
+const GITHUB_OAUTH_CALLBACK_PORT = 47832;
+const GITHUB_OAUTH_CALLBACK_PATH = '/oauth/github';
+const GITHUB_OAUTH_CALLBACK_URL = `http://127.0.0.1:${GITHUB_OAUTH_CALLBACK_PORT}${GITHUB_OAUTH_CALLBACK_PATH}`;
 
 let mainWindow;
-let previewWindow;
+const previewWindows = new Set();
 let tray;
 let history = [];
 let trash = [];
@@ -45,10 +53,24 @@ let settings = {
   shortcuts: ['Alt+Space', 'CommandOrControl+Shift+V', 'Control+Q'],
   launchAtLogin: false,
   defaultView: 'list',
-  windowBounds: null
+  windowBounds: null,
+  windowLayouts: {},
+  favoriteSync: {
+    enabled: false,
+    gistId: '',
+    token: '',
+    lastSyncedAt: '',
+    status: 'idle',
+    lastError: ''
+  }
 };
 let registeredShortcuts = [];
-const MAIN_WINDOW_TOP_LEVEL = 'screen-saver';
+let favoriteSyncTimer = null;
+let favoriteSyncInFlight = false;
+let githubLoginInFlight = false;
+let didRunBeforeQuitSync = false;
+let suppressBoundsSaveUntil = 0;
+const MAIN_WINDOW_TOP_LEVEL = 'floating';
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
@@ -70,12 +92,35 @@ function assetsDir() {
   return path.join(app.getPath('userData'), 'clipboard-assets');
 }
 
+function readJsonFile(filePath) {
+  try {
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
 function normalizeText(text) {
   return String(text || '').replace(/\r\n/g, '\n').trim();
 }
 
 function hash(value) {
   return crypto.createHash('sha256').update(value).digest('hex');
+}
+
+// Cheap content fingerprint for images: sampling a handful of bytes across the
+// raw bitmap is enough to tell two same-resolution screenshots apart (e.g. two
+// full-screen captures back to back) without paying for a full PNG+base64
+// encode on every poll tick.
+function quickImageFingerprint(image) {
+  const buf = image.toBitmap();
+  const len = buf.length;
+  if (!len) return '0';
+  const sampleCount = 64;
+  const stride = Math.max(1, Math.floor(len / sampleCount));
+  const sampleHash = crypto.createHash('md5');
+  for (let i = 0; i < len; i += stride) sampleHash.update(buf.subarray(i, i + 1));
+  return `${len}:${sampleHash.digest('hex')}`;
 }
 
 function truncate(value, max = 220) {
@@ -126,6 +171,443 @@ function loadHistory() {
 function saveHistory() {
   fs.mkdirSync(app.getPath('userData'), { recursive: true });
   fs.writeFileSync(dataPath(), JSON.stringify({ history, trash, pinnedIds: [...pinnedIds] }, null, 2));
+}
+
+function imageBase64FromPath(imagePath) {
+  if (!imagePath || !fs.existsSync(imagePath)) return '';
+  try {
+    return fs.readFileSync(imagePath).toString('base64');
+  } catch {
+    return '';
+  }
+}
+
+function writeSyncedImageAsset(id, base64) {
+  if (!base64) return {};
+  try {
+    const buffer = Buffer.from(base64, 'base64');
+    if (!buffer.length) return {};
+    fs.mkdirSync(assetsDir(), { recursive: true });
+    const safeId = String(id || hash(base64)).replace(/[^a-zA-Z0-9._-]/g, '_');
+    const imagePath = path.join(assetsDir(), `${safeId}.png`);
+    const thumbnailPath = path.join(assetsDir(), `${safeId}-thumb.png`);
+    fs.writeFileSync(imagePath, buffer);
+    const image = nativeImage.createFromBuffer(buffer);
+    if (image && !image.isEmpty()) {
+      const imageWidth = image.getSize().width;
+      fs.writeFileSync(thumbnailPath, image.resize({ width: Math.min(THUMBNAIL_MAX_WIDTH, imageWidth), quality: 'best' }).toPNG());
+      return { imagePath, thumbnailPath, imageSize: image.getSize() };
+    }
+    return { imagePath, thumbnailPath: imagePath };
+  } catch {
+    return {};
+  }
+}
+
+function favoriteSyncPayload() {
+  const favorites = history
+    .filter((item) => item.favorite)
+    .map((item) => ({
+      id: item.id,
+      signature: item.signature,
+      kind: item.kind,
+      title: item.title,
+      text: item.text || '',
+      html: item.html || '',
+      groupText: item.groupText || '',
+      createdAt: item.createdAt,
+      usedAt: item.usedAt,
+      source: item.source || 'sync',
+      tags: Array.isArray(item.tags) ? item.tags : inferTags(item.text || '', item.kind),
+      favorite: true,
+      favoriteName: item.favoriteName || '',
+      favoriteCategory: item.favoriteCategory || '默认',
+      favoriteUpdatedAt: item.favoriteUpdatedAt || item.usedAt || item.createdAt || new Date().toISOString(),
+      imageSize: item.imageSize || null,
+      imageBase64: imageBase64FromPath(item.imagePath)
+    }));
+  const deletedFavorites = [...history, ...trash]
+    .filter((item) => item.favoriteDeletedAt)
+    .map((item) => ({
+      id: item.id,
+      signature: item.signature,
+      deletedAt: item.favoriteDeletedAt
+    }));
+  return {
+    app: 'yclip',
+    version: 1,
+    updatedAt: new Date().toISOString(),
+    favorites,
+    deletedFavorites
+  };
+}
+
+function mergeFavoritePayload(payload) {
+  if (!payload || !Array.isArray(payload.favorites)) return 0;
+  let changed = 0;
+  const deleted = new Map(
+    (Array.isArray(payload.deletedFavorites) ? payload.deletedFavorites : [])
+      .filter((item) => item?.id || item?.signature)
+      .map((item) => [item.id || item.signature, item.deletedAt || ''])
+  );
+  payload.favorites.forEach((remote) => {
+    if (!remote || !remote.id) return;
+    const signature = remote.signature || remote.id;
+    const deletedAt = deleted.get(remote.id) || deleted.get(signature);
+    if (deletedAt && new Date(deletedAt).getTime() >= new Date(remote.favoriteUpdatedAt || remote.usedAt || remote.createdAt || 0).getTime()) {
+      return;
+    }
+    const existing = history.find((item) => item.id === remote.id || (signature && item.signature === signature));
+    if (existing?.favoriteDeletedAt && new Date(existing.favoriteDeletedAt).getTime() >= new Date(remote.favoriteUpdatedAt || remote.usedAt || remote.createdAt || 0).getTime()) {
+      return;
+    }
+    const imageAssets = !existing?.imagePath && remote.imageBase64
+      ? writeSyncedImageAsset(remote.id || signature, remote.imageBase64)
+      : {};
+    const favoriteFields = {
+      favorite: true,
+      favoriteName: normalizeText(remote.favoriteName || '').slice(0, 80),
+      favoriteCategory: normalizeText(remote.favoriteCategory || '默认').slice(0, 40) || '默认',
+      favoriteUpdatedAt: remote.favoriteUpdatedAt || remote.usedAt || remote.createdAt || new Date().toISOString(),
+      favoriteDeletedAt: ''
+    };
+    if (existing) {
+      const remoteUpdatedAt = new Date(favoriteFields.favoriteUpdatedAt || 0).getTime();
+      const localUpdatedAt = new Date(existing.favoriteUpdatedAt || existing.usedAt || existing.createdAt || 0).getTime();
+      if (remoteUpdatedAt >= localUpdatedAt) {
+        Object.assign(existing, favoriteFields);
+        changed += 1;
+      }
+      if (!existing.imagePath && imageAssets.imagePath) {
+        existing.imagePath = imageAssets.imagePath;
+        existing.thumbnailPath = imageAssets.thumbnailPath;
+        existing.imageSize = imageAssets.imageSize || remote.imageSize || null;
+        changed += 1;
+      }
+      return;
+    }
+    const kind = remote.kind || (remote.imageBase64 ? 'image' : 'text');
+    history.unshift({
+      id: remote.id,
+      signature,
+      kind,
+      title: remote.title || remote.favoriteName || truncate(remote.text || '', 80) || kindLabel(kind),
+      text: remote.text || '',
+      html: remote.html || '',
+      groupText: remote.groupText || '',
+      imagePath: imageAssets.imagePath || '',
+      thumbnailPath: imageAssets.thumbnailPath || '',
+      imageSize: imageAssets.imageSize || remote.imageSize || null,
+      createdAt: remote.createdAt || new Date().toISOString(),
+      usedAt: remote.usedAt || remote.createdAt || new Date().toISOString(),
+      source: remote.source || 'sync',
+      tags: Array.isArray(remote.tags) ? remote.tags : inferTags(remote.text || '', kind),
+      ...favoriteFields
+    });
+    changed += 1;
+  });
+  deleted.forEach((deletedAt, key) => {
+    const existing = history.find((item) => item.id === key || item.signature === key);
+    if (!existing?.favorite) return;
+    const favoriteUpdatedAt = new Date(existing.favoriteUpdatedAt || existing.usedAt || existing.createdAt || 0).getTime();
+    if (new Date(deletedAt).getTime() < favoriteUpdatedAt) return;
+    existing.favorite = false;
+    existing.favoriteDeletedAt = deletedAt || new Date().toISOString();
+    changed += 1;
+  });
+  if (changed) {
+    history = history.slice(0, MAX_ITEMS);
+    saveHistory();
+  }
+  return changed;
+}
+
+async function githubGistRequest(method, endpoint, body) {
+  const token = decryptSecret(settings.favoriteSync?.token);
+  if (!token) throw new Error('还没有登录 GitHub');
+  const response = await fetch(`https://api.github.com${endpoint}`, {
+    method,
+    headers: {
+      Accept: 'application/vnd.github+json',
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+      'X-GitHub-Api-Version': '2022-11-28'
+    },
+    body: body ? JSON.stringify(body) : undefined
+  });
+  if (!response.ok) {
+    const message = await response.text().catch(() => '');
+    throw new Error(`GitHub 同步失败：${response.status} ${message.slice(0, 120)}`);
+  }
+  return response.status === 204 ? null : response.json();
+}
+
+function githubOAuthClientId() {
+  const fromEnv = process.env.YCLIP_GITHUB_CLIENT_ID || process.env.GITHUB_CLIENT_ID || '';
+  if (fromEnv) return fromEnv.trim();
+
+  const candidates = [
+    path.join(app.getAppPath(), 'github-oauth.json'),
+    path.join(process.resourcesPath || '', 'github-oauth.json')
+  ];
+  for (const filePath of candidates) {
+    const parsed = readJsonFile(filePath);
+    const clientId = parsed?.clientId || parsed?.githubOAuthClientId || '';
+    if (clientId) return String(clientId).trim();
+  }
+  return '';
+}
+
+function githubCliToken() {
+  try {
+    return execFileSync('gh', ['auth', 'token'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 3000
+    }).trim();
+  } catch {
+    return '';
+  }
+}
+
+function githubLoginAvailable() {
+  return Boolean(githubOAuthClientId() || githubCliToken());
+}
+
+function base64Url(value) {
+  return Buffer.from(value)
+    .toString('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/g, '');
+}
+
+function randomOAuthValue(bytes = 32) {
+  return base64Url(crypto.randomBytes(bytes));
+}
+
+function pkceChallenge(verifier) {
+  return base64Url(crypto.createHash('sha256').update(verifier).digest());
+}
+
+function waitForOAuthCallback(expectedState) {
+  return new Promise((resolve, reject) => {
+    let timeout = null;
+    const finish = (callback) => {
+      if (timeout) clearTimeout(timeout);
+      server.close(() => {});
+      callback();
+    };
+    const server = http.createServer((request, response) => {
+      const url = new URL(request.url, GITHUB_OAUTH_CALLBACK_URL);
+      if (url.pathname !== GITHUB_OAUTH_CALLBACK_PATH) {
+        response.writeHead(404);
+        response.end('Not found');
+        return;
+      }
+
+      const code = url.searchParams.get('code');
+      const state = url.searchParams.get('state');
+      const error = url.searchParams.get('error_description') || url.searchParams.get('error');
+      response.writeHead(error ? 400 : 200, { 'Content-Type': 'text/html; charset=utf-8' });
+      response.end(error
+        ? '<html><body>GitHub login failed. You can close this window.</body></html>'
+        : '<html><body>GitHub login complete. You can return to yclip.</body></html>');
+
+      if (error) {
+        finish(() => reject(new Error(error)));
+        return;
+      }
+      if (!code || state !== expectedState) {
+        finish(() => reject(new Error('GitHub 登录校验失败')));
+        return;
+      }
+      finish(() => resolve(code));
+    });
+
+    server.once('error', reject);
+    server.listen(GITHUB_OAUTH_CALLBACK_PORT, '127.0.0.1');
+    timeout = setTimeout(() => {
+      server.close(() => {});
+      reject(new Error('GitHub 登录超时'));
+    }, 180000);
+  });
+}
+
+async function exchangeGitHubCode(code, verifier) {
+  const response = await fetch('https://github.com/login/oauth/access_token', {
+    method: 'POST',
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      client_id: githubOAuthClientId(),
+      code,
+      redirect_uri: GITHUB_OAUTH_CALLBACK_URL,
+      code_verifier: verifier
+    })
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok || payload.error) {
+    throw new Error(payload.error_description || payload.error || 'GitHub 登录失败');
+  }
+  if (!payload.access_token) throw new Error('GitHub 没有返回登录凭证');
+  return payload.access_token;
+}
+
+async function loginGitHubForFavorites() {
+  if (githubLoginInFlight) return { ok: false, message: 'GitHub 登录正在进行' };
+  const clientId = githubOAuthClientId();
+  githubLoginInFlight = true;
+  settings.favoriteSync.status = 'syncing';
+  settings.favoriteSync.lastError = '';
+  saveSettings();
+  try {
+    if (!clientId) {
+      const token = githubCliToken();
+      if (!token) throw new Error('GitHub 登录暂不可用');
+      settings.favoriteSync.enabled = true;
+      settings.favoriteSync.token = encryptSecret(token);
+      settings.favoriteSync.status = 'syncing';
+      settings.favoriteSync.lastError = '';
+      await syncFavoritesNow({ broadcastAfter: true });
+      showMainWindow();
+      return { ok: true, settings: publicSettings(), message: '已登录 GitHub' };
+    }
+
+    const state = randomOAuthValue();
+    const verifier = randomOAuthValue(48);
+    const params = new URLSearchParams({
+      client_id: clientId,
+      redirect_uri: GITHUB_OAUTH_CALLBACK_URL,
+      scope: 'gist',
+      state,
+      code_challenge: pkceChallenge(verifier),
+      code_challenge_method: 'S256',
+      allow_signup: 'true'
+    });
+    const callbackPromise = waitForOAuthCallback(state);
+    await shell.openExternal(`https://github.com/login/oauth/authorize?${params.toString()}`);
+    const code = await callbackPromise;
+    const token = await exchangeGitHubCode(code, verifier);
+    settings.favoriteSync.enabled = true;
+    settings.favoriteSync.token = encryptSecret(token);
+    settings.favoriteSync.status = 'syncing';
+    settings.favoriteSync.lastError = '';
+    await syncFavoritesNow({ broadcastAfter: true });
+    showMainWindow();
+    return { ok: true, settings: publicSettings(), message: '已登录 GitHub' };
+  } catch (error) {
+    settings.favoriteSync.status = 'error';
+    settings.favoriteSync.lastError = error?.message || '登录失败';
+    saveSettings();
+    throw error;
+  } finally {
+    githubLoginInFlight = false;
+  }
+}
+
+function logoutGitHubForFavorites() {
+  clearTimeout(favoriteSyncTimer);
+  settings.favoriteSync = normalizeFavoriteSyncSettings({ enabled: false });
+  saveSettings();
+  return { ok: true, settings: publicSettings() };
+}
+
+async function readRemoteFavorites() {
+  const gistId = decryptSecret(settings.favoriteSync?.gistId);
+  if (!gistId) return null;
+  const gist = await githubGistRequest('GET', `/gists/${gistId}`);
+  const content = gist?.files?.[FAVORITES_SYNC_FILE]?.content;
+  if (!content) return null;
+  return JSON.parse(content);
+}
+
+async function findExistingFavoritesGist() {
+  const gists = await githubGistRequest('GET', '/gists?per_page=100');
+  const match = Array.isArray(gists)
+    ? gists.find((gist) => gist?.files?.[FAVORITES_SYNC_FILE])
+    : null;
+  if (!match?.id) return '';
+  settings.favoriteSync.gistId = encryptSecret(match.id);
+  saveSettings();
+  return match.id;
+}
+
+async function writeRemoteFavorites(payload) {
+  const content = JSON.stringify(payload, null, 2);
+  const existingGistId = decryptSecret(settings.favoriteSync?.gistId) || await findExistingFavoritesGist();
+  if (existingGistId) {
+    await githubGistRequest('PATCH', `/gists/${existingGistId}`, {
+      files: {
+        [FAVORITES_SYNC_FILE]: { content }
+      }
+    });
+    return existingGistId;
+  }
+  const gist = await githubGistRequest('POST', '/gists', {
+    description: 'yclip favorites sync',
+    public: false,
+    files: {
+      [FAVORITES_SYNC_FILE]: { content }
+    }
+  });
+  settings.favoriteSync.gistId = encryptSecret(gist.id);
+  saveSettings();
+  return gist.id;
+}
+
+async function syncFavoritesNow({ broadcastAfter = true } = {}) {
+  if (!settings.favoriteSync?.enabled) return { ok: false, skipped: true, message: '收藏云同步未开启' };
+  if (favoriteSyncInFlight) return { ok: false, skipped: true, message: '收藏同步正在进行' };
+  favoriteSyncInFlight = true;
+  settings.favoriteSync.status = 'syncing';
+  settings.favoriteSync.lastError = '';
+  saveSettings();
+  broadcastSyncStatus();
+  try {
+    if (!decryptSecret(settings.favoriteSync?.gistId)) await findExistingFavoritesGist();
+    const remote = await readRemoteFavorites();
+    const imported = mergeFavoritePayload(remote);
+    const gistId = await writeRemoteFavorites(favoriteSyncPayload());
+    settings.favoriteSync.gistId = encryptSecret(gistId);
+    settings.favoriteSync.lastSyncedAt = new Date().toISOString();
+    settings.favoriteSync.status = 'synced';
+    settings.favoriteSync.lastError = '';
+    saveSettings();
+    if (broadcastAfter && imported) broadcast({ force: true });
+    broadcastSyncStatus();
+    return {
+      ok: true,
+      imported,
+      lastSyncedAt: settings.favoriteSync.lastSyncedAt,
+      message: imported ? `已同步，合并 ${imported} 条收藏` : '收藏已同步'
+    };
+  } catch (error) {
+    settings.favoriteSync.status = 'error';
+    settings.favoriteSync.lastError = error?.message || '同步失败';
+    saveSettings();
+    broadcastSyncStatus();
+    throw error;
+  } finally {
+    favoriteSyncInFlight = false;
+  }
+}
+
+function scheduleFavoriteSync() {
+  if (!settings.favoriteSync?.enabled || !decryptSecret(settings.favoriteSync?.token)) return;
+  clearTimeout(favoriteSyncTimer);
+  favoriteSyncTimer = setTimeout(() => {
+    syncFavoritesNow().catch((error) => {
+      console.error('[favorite-sync]', error);
+    });
+  }, 1200);
+}
+
+function broadcastSyncStatus() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  mainWindow.webContents.send('favorites:sync-status', publicSettings().favoriteSync);
 }
 
 function moveItemsToTrash(items, reason = 'delete') {
@@ -305,21 +787,56 @@ function isIgnoredFileClipboard() {
   return Boolean(key && ignoredClipboardFileKeys.has(key));
 }
 
+function canonicalShortcutForComparison(shortcut) {
+  return String(shortcut || '')
+    .trim()
+    .replace(/Option/g, 'Alt')
+    .replace(/CommandOrControl/g, 'Command')
+    .replace(/CmdOrCtrl/g, 'Command')
+    .replace(/Cmd/g, 'Command');
+}
+
+function normalizeShortcutList(value, fallback = FALLBACK_SHORTCUTS) {
+  const seen = new Set();
+  const shortcuts = (Array.isArray(value) ? value : [])
+    .map((item) => String(item || '').trim().replace(/Option/g, 'Alt'))
+    .filter(Boolean)
+    .filter((shortcut) => {
+      const key = canonicalShortcutForComparison(shortcut);
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+
+  const hasCustomShortcut = shortcuts.some((shortcut) => !DEFAULT_SHORTCUT_KEYS.has(canonicalShortcutForComparison(shortcut)));
+  const visibleShortcuts = hasCustomShortcut
+    ? shortcuts.filter((shortcut) => !DEFAULT_SHORTCUT_KEYS.has(canonicalShortcutForComparison(shortcut)))
+    : shortcuts;
+
+  return visibleShortcuts.length ? visibleShortcuts : [...fallback];
+}
+
 function loadSettings() {
   try {
     const parsed = JSON.parse(fs.readFileSync(settingsPath(), 'utf8'));
+    const shortcuts = normalizeShortcutList(parsed.shortcuts);
     settings = {
-      shortcuts: Array.isArray(parsed.shortcuts) && parsed.shortcuts.length ? parsed.shortcuts : settings.shortcuts,
+      shortcuts,
       launchAtLogin: Boolean(parsed.launchAtLogin),
       defaultView: parsed.defaultView === 'gallery' ? 'gallery' : 'list',
-      windowBounds: normalizeWindowBounds(parsed.windowBounds)
+      windowBounds: normalizeWindowBounds(parsed.windowBounds),
+      windowLayouts: normalizeWindowLayouts(parsed.windowLayouts),
+      favoriteSync: normalizeFavoriteSyncSettings(parsed.favoriteSync)
     };
+    if (JSON.stringify(parsed.shortcuts || []) !== JSON.stringify(shortcuts)) saveSettings();
   } catch {
     settings = {
-      shortcuts: ['Alt+Space', 'CommandOrControl+Shift+V', 'Control+Q'],
+      shortcuts: [...FALLBACK_SHORTCUTS],
       launchAtLogin: false,
       defaultView: 'list',
-      windowBounds: null
+      windowBounds: null,
+      windowLayouts: {},
+      favoriteSync: normalizeFavoriteSyncSettings()
     };
   }
 }
@@ -329,6 +846,109 @@ function saveSettings() {
   fs.writeFileSync(settingsPath(), JSON.stringify(settings, null, 2));
 }
 
+function normalizeFavoriteSyncSettings(value = {}) {
+  return {
+    enabled: Boolean(value.enabled),
+    gistId: String(value.gistId || '').trim(),
+    token: String(value.token || ''),
+    lastSyncedAt: String(value.lastSyncedAt || ''),
+    status: ['idle', 'syncing', 'synced', 'error'].includes(value.status) ? value.status : 'idle',
+    lastError: String(value.lastError || '')
+  };
+}
+
+function encryptSecret(value) {
+  const text = String(value || '').trim();
+  if (!text) return '';
+  try {
+    if (safeStorage?.isEncryptionAvailable()) {
+      return `safe:${safeStorage.encryptString(text).toString('base64')}`;
+    }
+  } catch {
+    // Fall through to base64 so sync still works on systems without keychain access.
+  }
+  return `plain:${Buffer.from(text, 'utf8').toString('base64')}`;
+}
+
+function decryptSecret(value) {
+  const text = String(value || '');
+  if (!text) return '';
+  try {
+    if (text.startsWith('safe:')) {
+      return safeStorage.decryptString(Buffer.from(text.slice(5), 'base64'));
+    }
+    if (text.startsWith('plain:')) {
+      return Buffer.from(text.slice(6), 'base64').toString('utf8');
+    }
+  } catch {
+    return '';
+  }
+  return text;
+}
+
+function publicSettings() {
+  const loggedIn = Boolean(decryptSecret(settings.favoriteSync?.token));
+  return {
+    shortcuts: settings.shortcuts,
+    launchAtLogin: settings.launchAtLogin,
+    defaultView: settings.defaultView,
+    windowBounds: settings.windowBounds,
+    favoriteSync: {
+      enabled: Boolean(settings.favoriteSync?.enabled),
+      loggedIn,
+      loginAvailable: githubLoginAvailable(),
+      status: settings.favoriteSync?.status || (loggedIn ? 'synced' : 'idle'),
+      lastSyncedAt: settings.favoriteSync?.lastSyncedAt || '',
+      lastError: settings.favoriteSync?.lastError || ''
+    }
+  };
+}
+
+function adaptiveWindowSize(display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint())) {
+  const area = display.workArea;
+  const shortSide = Math.min(area.width, area.height);
+  const compact = shortSide < 900;
+  const mid = shortSide < 1080;
+  const widthRatio = compact ? 0.9 : mid ? 0.82 : 0.58;
+  const heightRatio = compact ? 0.86 : mid ? 0.82 : 0.78;
+  const maxWidth = Math.max(MIN_WINDOW_WIDTH, Math.round(area.width * 0.94));
+  const maxHeight = Math.max(MIN_WINDOW_HEIGHT, Math.round(area.height * 0.9));
+  const preferredWidth = compact ? 720 : mid ? 840 : 1080;
+  const preferredHeight = compact ? 560 : mid ? 620 : 720;
+  return {
+    width: Math.max(MIN_WINDOW_WIDTH, Math.min(maxWidth, Math.round(Math.min(preferredWidth, area.width * widthRatio)))),
+    height: Math.max(MIN_WINDOW_HEIGHT, Math.min(maxHeight, Math.round(Math.min(preferredHeight, area.height * heightRatio)))),
+    maxWidth,
+    maxHeight
+  };
+}
+
+function fitBoundsToDisplay(bounds, display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint())) {
+  if (!bounds) return null;
+  const area = display.workArea;
+  const adaptive = adaptiveWindowSize(display);
+  const savedArea = bounds.displayWorkArea;
+  const savedShortSide = savedArea ? Math.min(savedArea.width, savedArea.height) : 0;
+  const currentShortSide = Math.min(area.width, area.height);
+  const displayChanged = bounds.layoutVersion !== WINDOW_LAYOUT_VERSION || !savedArea || Math.abs(savedShortSide - currentShortSide) > 120;
+  const widthLimit = displayChanged ? adaptive.width : adaptive.maxWidth;
+  const heightLimit = displayChanged ? adaptive.height : adaptive.maxHeight;
+  const width = Math.max(MIN_WINDOW_WIDTH, Math.min(bounds.width, widthLimit));
+  const height = Math.max(MIN_WINDOW_HEIGHT, Math.min(bounds.height, heightLimit));
+  const x = Math.min(Math.max(bounds.x, area.x), area.x + area.width - width);
+  const y = Math.min(Math.max(bounds.y, area.y), area.y + area.height - height);
+  return {
+    x: Math.round(x),
+    y: Math.round(y),
+    width: Math.round(width),
+    height: Math.round(height)
+  };
+}
+
+function displayKey(display) {
+  return String(display?.id ?? 'default');
+}
+
 function normalizeWindowBounds(bounds) {
   if (!bounds || typeof bounds !== 'object') return null;
   const width = Math.round(Number(bounds.width));
@@ -336,11 +956,48 @@ function normalizeWindowBounds(bounds) {
   const x = Math.round(Number(bounds.x));
   const y = Math.round(Number(bounds.y));
   if (![x, y, width, height].every(Number.isFinite)) return null;
-  return {
+  const normalized = {
     x,
     y,
     width: Math.max(MIN_WINDOW_WIDTH, width),
     height: Math.max(MIN_WINDOW_HEIGHT, height)
+  };
+  if (bounds.displayWorkArea && typeof bounds.displayWorkArea === 'object') {
+    const areaWidth = Math.round(Number(bounds.displayWorkArea.width));
+    const areaHeight = Math.round(Number(bounds.displayWorkArea.height));
+    if ([areaWidth, areaHeight].every(Number.isFinite)) {
+      normalized.displayWorkArea = { width: areaWidth, height: areaHeight };
+    }
+  }
+  if (Number(bounds.layoutVersion) === WINDOW_LAYOUT_VERSION) normalized.layoutVersion = WINDOW_LAYOUT_VERSION;
+  if (bounds.displayId !== undefined && bounds.displayId !== null) normalized.displayId = String(bounds.displayId);
+  return normalized;
+}
+
+function normalizeWindowLayouts(layouts = {}) {
+  if (!layouts || typeof layouts !== 'object') return {};
+  return Object.fromEntries(
+    Object.entries(layouts)
+      .map(([key, bounds]) => {
+        const normalized = normalizeWindowBounds(bounds);
+        return normalized ? [String(key), normalized] : null;
+      })
+      .filter(Boolean)
+  );
+}
+
+function constrainBoundsToDisplay(bounds, display) {
+  if (!bounds || !display) return null;
+  const area = display.workArea;
+  const width = Math.max(MIN_WINDOW_WIDTH, Math.min(bounds.width, area.width));
+  const height = Math.max(MIN_WINDOW_HEIGHT, Math.min(bounds.height, area.height));
+  const x = Math.min(Math.max(bounds.x, area.x), area.x + area.width - width);
+  const y = Math.min(Math.max(bounds.y, area.y), area.y + area.height - height);
+  return {
+    x: Math.round(x),
+    y: Math.round(y),
+    width: Math.round(width),
+    height: Math.round(height)
   };
 }
 
@@ -359,20 +1016,97 @@ function saveMainWindowBounds() {
   if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isMinimized() || mainWindow.isFullScreen()) return;
   const nextBounds = normalizeWindowBounds(mainWindow.getBounds());
   if (!nextBounds) return;
+  const display = screen.getDisplayMatching(nextBounds);
+  nextBounds.displayWorkArea = {
+    width: display.workArea.width,
+    height: display.workArea.height
+  };
+  nextBounds.layoutVersion = WINDOW_LAYOUT_VERSION;
+  nextBounds.displayId = displayKey(display);
   settings.windowBounds = nextBounds;
+  settings.windowLayouts = {
+    ...(settings.windowLayouts || {}),
+    [nextBounds.displayId]: nextBounds
+  };
   saveSettings();
 }
 
 function queueMainWindowBoundsSave() {
+  if (Date.now() < suppressBoundsSaveUntil) return;
   clearTimeout(boundsSaveTimer);
   boundsSaveTimer = setTimeout(saveMainWindowBounds, 250);
 }
 
+function setMainWindowBounds(bounds) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  suppressBoundsSaveUntil = Date.now() + 500;
+  mainWindow.setBounds(bounds);
+}
+
+function launchAgentPlistPath() {
+  return path.join(app.getPath('home'), 'Library', 'LaunchAgents', 'com.local.yclip.autostart.plist');
+}
+
+// Unsigned/ad-hoc-signed apps are frequently denied by macOS's modern login-item
+// API (SMAppService) with "Operation not permitted". A LaunchAgent is the
+// reliable fallback that still works without code signing.
+function applyLaunchAtLoginViaLaunchAgent() {
+  if (process.platform !== 'darwin' || !app.isPackaged) return;
+  const plistPath = launchAgentPlistPath();
+  if (!settings.launchAtLogin) {
+    if (fs.existsSync(plistPath)) {
+      execFile('launchctl', ['unload', plistPath], () => {
+        try { fs.unlinkSync(plistPath); } catch {}
+      });
+    }
+    return;
+  }
+  const bundlePath = path.resolve(path.join(path.dirname(process.execPath), '..', '..'));
+  const plist = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.local.yclip.autostart</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/open</string>
+    <string>-a</string>
+    <string>${bundlePath}</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+</dict>
+</plist>
+`;
+  try {
+    fs.mkdirSync(path.dirname(plistPath), { recursive: true });
+    fs.writeFileSync(plistPath, plist);
+    execFile('launchctl', ['unload', plistPath], () => {
+      execFile('launchctl', ['load', plistPath], (error) => {
+        if (error) console.error('[launch-at-login] launchctl load failed', error);
+      });
+    });
+  } catch (error) {
+    console.error('[launch-at-login] failed to write LaunchAgent', error);
+  }
+}
+
 function applyLaunchAtLogin() {
-  app.setLoginItemSettings({
+  const loginSettings = {
     openAtLogin: settings.launchAtLogin,
     openAsHidden: true
-  });
+  };
+  if (!app.isPackaged) {
+    loginSettings.path = process.execPath;
+    loginSettings.args = [app.getAppPath()];
+  }
+  try {
+    app.setLoginItemSettings(loginSettings);
+  } catch (error) {
+    console.error('[launch-at-login] setLoginItemSettings failed', error);
+  }
+  applyLaunchAtLoginViaLaunchAgent();
 }
 
 function registerConfiguredShortcuts(shortcuts = settings.shortcuts) {
@@ -380,10 +1114,9 @@ function registerConfiguredShortcuts(shortcuts = settings.shortcuts) {
   registeredShortcuts = [];
 
   const failed = [];
-  const requestedShortcuts = shortcuts.map((item) => String(item || '').trim()).filter(Boolean);
+  const requestedShortcuts = normalizeShortcutList(shortcuts);
   const requestedSet = new Set(requestedShortcuts);
-  const uniqueShortcuts = [...new Set([...(requestedShortcuts.length ? requestedShortcuts : []), ...FALLBACK_SHORTCUTS])];
-  uniqueShortcuts.forEach((shortcut) => {
+  requestedShortcuts.forEach((shortcut) => {
     const ok = globalShortcut.register(shortcut, toggleWindow);
     if (ok) registeredShortcuts.push(shortcut);
     else if (requestedSet.has(shortcut)) failed.push(shortcut);
@@ -544,20 +1277,28 @@ function centerMainWindowOnActiveDisplay() {
   if (!mainWindow) return;
   const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
   const area = display.workArea;
-  const bounds = mainWindow.getBounds();
-  mainWindow.setBounds({
-    x: Math.round(area.x + (area.width - bounds.width) / 2),
-    y: Math.round(area.y + (area.height - bounds.height) / 2),
-    width: bounds.width,
-    height: bounds.height
+  const currentBounds = mainWindow.getBounds();
+  const width = Math.max(MIN_WINDOW_WIDTH, Math.min(currentBounds.width, Math.round(area.width * 0.94)));
+  const height = Math.max(MIN_WINDOW_HEIGHT, Math.min(currentBounds.height, Math.round(area.height * 0.9)));
+  setMainWindowBounds({
+    x: Math.round(area.x + (area.width - width) / 2),
+    y: Math.round(area.y + (area.height - height) / 2),
+    width,
+    height
   });
 }
 
 function restoreMainWindowBounds() {
   if (!mainWindow) return false;
-  const bounds = normalizeWindowBounds(settings.windowBounds);
-  if (!bounds || !boundsFitDisplay(bounds)) return false;
-  mainWindow.setBounds(bounds);
+  const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+  const key = displayKey(display);
+  const savedForDisplay = normalizeWindowBounds(settings.windowLayouts?.[key]);
+  const legacyBounds = normalizeWindowBounds(settings.windowBounds);
+  const legacyMatchesDisplay = legacyBounds?.displayId && legacyBounds.displayId === key;
+  const bounds = savedForDisplay || (legacyMatchesDisplay ? legacyBounds : null);
+  const nextBounds = constrainBoundsToDisplay(bounds, display);
+  if (!nextBounds) return false;
+  setMainWindowBounds(nextBounds);
   return true;
 }
 
@@ -565,8 +1306,17 @@ function prepareMainWindowForOverlay() {
   if (!mainWindow) return;
   mainWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
   mainWindow.setAlwaysOnTop(true, MAIN_WINDOW_TOP_LEVEL);
-  restoreMainWindowBounds();
-  centerMainWindowOnActiveDisplay();
+  if (!restoreMainWindowBounds()) {
+    const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+    const area = display.workArea;
+    const size = adaptiveWindowSize(display);
+    setMainWindowBounds({
+      x: Math.round(area.x + (area.width - size.width) / 2),
+      y: Math.round(area.y + (area.height - size.height) / 2),
+      width: size.width,
+      height: size.height
+    });
+  }
 }
 
 function cancelPendingHide() {
@@ -578,8 +1328,11 @@ function hideMainWindow(options = {}) {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   clearTimeout(pendingHideTimer);
   const saveBounds = options.saveBounds !== false;
+  if (saveBounds) {
+    clearTimeout(boundsSaveTimer);
+    saveMainWindowBounds();
+  }
   mainWindow.hide();
-  if (saveBounds) queueMainWindowBoundsSave();
   scheduleClipboardPoll(HIDDEN_POLL_MS);
 }
 
@@ -595,23 +1348,34 @@ function showMainWindow() {
   if (!mainWindow || mainWindow.isDestroyed()) createWindow();
   suppressBlurHideUntil = Date.now() + 1800;
   cancelPendingHide();
-  app.show();
-  app.focus({ steal: true });
   prepareMainWindowForOverlay();
+  app.show();
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
   mainWindow.moveTop();
+  // Accessory-policy apps need to steal activation, otherwise macOS
+  // switches to the Desktop Space instead of overlaying the window on
+  // top of another app's fullscreen Space.
+  if (process.platform === 'darwin') app.focus({ steal: true });
   mainWindow.focus();
   broadcast({ force: true });
+  mainWindow.webContents.send('window:showed');
   scheduleClipboardPoll(COPY_WINDOW_POLL_MS);
+}
+
+function handleDisplayLayoutChange() {
+  if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible()) return;
+  prepareMainWindowForOverlay();
 }
 
 function restoreMainWindowAfterPreview() {
   if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible()) return;
   clearTimeout(blurHideTimer);
+  mainWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
   mainWindow.setAlwaysOnTop(true, MAIN_WINDOW_TOP_LEVEL);
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
+  if (process.platform === 'darwin') app.focus({ steal: true });
   mainWindow.focus();
 }
 
@@ -683,7 +1447,7 @@ function readClipboardItem() {
   if (!text && !html && !hasImage) return null;
 
   const imageSize = hasImage ? image.getSize() : null;
-  const quickCheck = `${text}||${html.length}||${hasImage ? `${imageSize.width}x${imageSize.height}` : ''}`;
+  const quickCheck = `${text}||${html.length}||${hasImage ? `${imageSize.width}x${imageSize.height}:${quickImageFingerprint(image)}` : ''}`;
   if (quickCheck === lastPollQuickCheck) return null;
   lastPollQuickCheck = quickCheck;
   const signature = hash([text, html, hasImage ? image.toDataURL() : ''].join('\n--clip--\n'));
@@ -1068,9 +1832,11 @@ async function createGroupCopy(ids, options = {}) {
 }
 
 function createWindow() {
+  const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+  const size = adaptiveWindowSize(display);
   mainWindow = new BrowserWindow({
-    width: 1120,
-    height: 760,
+    width: size.width,
+    height: size.height,
     minWidth: MIN_WINDOW_WIDTH,
     minHeight: MIN_WINDOW_HEIGHT,
     title: 'AI Clipboard',
@@ -1080,6 +1846,7 @@ function createWindow() {
     hasShadow: false,
     show: false,
     skipTaskbar: true,
+    ...(process.platform === 'darwin' ? { type: 'panel' } : {}),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -1099,11 +1866,12 @@ function createWindow() {
   mainWindow.once('ready-to-show', () => {
     suppressBlurHideUntil = Date.now() + 1800;
     cancelPendingHide();
-    app.show();
-    app.focus({ steal: true });
     prepareMainWindowForOverlay();
+    app.show();
     mainWindow.show();
     mainWindow.moveTop();
+    if (process.platform === 'darwin') app.focus({ steal: true });
+    mainWindow.focus();
   });
   mainWindow.on('show', cancelPendingHide);
   mainWindow.on('moved', queueMainWindowBoundsSave);
@@ -1115,7 +1883,7 @@ function createWindow() {
     clearTimeout(blurHideTimer);
     blurHideTimer = setTimeout(() => {
       if (Date.now() < suppressBlurHideUntil) return;
-      if (previewWindow && !previewWindow.isDestroyed()) return;
+      if (previewWindows.size > 0) return;
       hideMainWindow();
     }, 120);
   });
@@ -1151,10 +1919,6 @@ function createPreviewWindow(item) {
   const previewX = Math.round(area.x + (area.width - previewWidth) / 2);
   const previewY = Math.round(area.y + (area.height - previewHeight) / 2);
 
-  if (previewWindow && !previewWindow.isDestroyed()) {
-    previewWindow.close();
-  }
-
   if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()) {
     mainWindow.setAlwaysOnTop(false);
   }
@@ -1181,9 +1945,9 @@ function createPreviewWindow(item) {
       spellcheck: false
     }
   });
-  previewWindow = nextPreviewWindow;
-  previewWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
-  previewWindow.setAlwaysOnTop(true, 'screen-saver');
+  previewWindows.add(nextPreviewWindow);
+  nextPreviewWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  nextPreviewWindow.setAlwaysOnTop(true, MAIN_WINDOW_TOP_LEVEL);
 
   nextPreviewWindow.loadFile(path.join(__dirname, 'renderer', 'preview.html'));
   nextPreviewWindow.once('ready-to-show', () => {
@@ -1201,8 +1965,8 @@ function createPreviewWindow(item) {
   });
   nextPreviewWindow.on('closed', () => {
     clearTimeout(blurHideTimer);
-    if (previewWindow === nextPreviewWindow) previewWindow = null;
-    restoreMainWindowAfterPreview();
+    previewWindows.delete(nextPreviewWindow);
+    if (previewWindows.size === 0) restoreMainWindowAfterPreview();
   });
   return true;
 }
@@ -1273,14 +2037,22 @@ function formatForAI(items, mode) {
     .join('\n\n---\n\n');
 }
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   loadHistory();
   loadSettings();
+  if (settings.favoriteSync.enabled && decryptSecret(settings.favoriteSync.token)) {
+    await syncFavoritesNow({ broadcastAfter: false }).catch((error) => {
+      console.error('[favorite-sync:start]', error);
+    });
+  }
   applyLaunchAtLogin();
   createApplicationMenu();
   createDockMenu();
-  createWindow();
+  if (!mainWindow || mainWindow.isDestroyed()) createWindow();
   createTray();
+  screen.on('display-added', handleDisplayLayoutChange);
+  screen.on('display-removed', handleDisplayLayoutChange);
+  screen.on('display-metrics-changed', handleDisplayLayoutChange);
   startCopyMonitor();
   lastSignature = currentClipboardSignature() || lastSignature;
   pollClipboard();
@@ -1304,30 +2076,42 @@ app.whenReady().then(() => {
   ipcMain.on('window:hide-now', () => {
     hideMainWindow({ saveBounds: false });
   });
-  ipcMain.handle('settings:get', () => settings);
+  ipcMain.handle('settings:get', () => publicSettings());
   ipcMain.handle('settings:save', (_event, nextSettings) => {
     const shortcuts = Array.isArray(nextSettings?.shortcuts)
-      ? nextSettings.shortcuts.map((item) => String(item || '').trim()).filter(Boolean)
-      : settings.shortcuts;
+      ? normalizeShortcutList(nextSettings.shortcuts)
+      : normalizeShortcutList(settings.shortcuts);
     const nextSavedSettings = {
-      shortcuts: shortcuts.length ? shortcuts : ['Alt+Space'],
+      shortcuts,
       launchAtLogin: Boolean(nextSettings?.launchAtLogin),
       defaultView: nextSettings?.defaultView === 'gallery' ? 'gallery' : 'list',
-      windowBounds: settings.windowBounds
+      windowBounds: settings.windowBounds,
+      windowLayouts: settings.windowLayouts || {},
+      favoriteSync: {
+        ...settings.favoriteSync,
+        enabled: Boolean(nextSettings?.favoriteSync?.enabled)
+      }
     };
 
     const previousSettings = settings;
     const failedShortcuts = registerConfiguredShortcuts(nextSavedSettings.shortcuts);
     if (failedShortcuts.length) {
       registerConfiguredShortcuts(previousSettings.shortcuts);
-      return { settings: previousSettings, failedShortcuts };
+      return { settings: publicSettings(), failedShortcuts };
     }
 
     settings = nextSavedSettings;
     saveSettings();
     applyLaunchAtLogin();
-    return { settings, failedShortcuts };
+    if (settings.favoriteSync.enabled && decryptSecret(settings.favoriteSync.token)) scheduleFavoriteSync();
+    return { settings: publicSettings(), failedShortcuts };
   });
+  ipcMain.handle('favorites:sync-now', async () => {
+    const result = await syncFavoritesNow();
+    return { ...result, settings: publicSettings() };
+  });
+  ipcMain.handle('favorites:login', async () => loginGitHubForFavorites());
+  ipcMain.handle('favorites:logout', () => logoutGitHubForFavorites());
   ipcMain.handle('item:copy', async (_event, id, options = {}) => {
     const item = history.find((entry) => entry.id === id);
     if (!item) return false;
@@ -1400,17 +2184,23 @@ app.whenReady().then(() => {
     });
     scheduleHideMainWindow(600, { saveBounds: false });
   });
-  ipcMain.handle('preview:close', () => {
-    if (previewWindow && !previewWindow.isDestroyed()) previewWindow.close();
+  ipcMain.handle('preview:close', (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (win && !win.isDestroyed()) win.close();
     return true;
   });
   ipcMain.handle('item:delete', (_event, id) => {
     const item = history.find((entry) => entry.id === id);
     if (!item) return false;
+    if (item.favorite) {
+      item.favorite = false;
+      item.favoriteDeletedAt = new Date().toISOString();
+    }
     moveItemsToTrash([item], 'delete');
     history = history.filter((entry) => entry.id !== id);
     pinnedIds.delete(id);
     saveHistory();
+    scheduleFavoriteSync();
     broadcast();
     return true;
   });
@@ -1418,8 +2208,15 @@ app.whenReady().then(() => {
     const item = history.find((entry) => entry.id === id);
     if (!item) return false;
     item.favorite = !item.favorite;
-    if (item.favorite && !item.favoriteCategory) item.favoriteCategory = '默认';
+    if (item.favorite) {
+      if (!item.favoriteCategory) item.favoriteCategory = '默认';
+      item.favoriteUpdatedAt = new Date().toISOString();
+      item.favoriteDeletedAt = '';
+    } else {
+      item.favoriteDeletedAt = new Date().toISOString();
+    }
     saveHistory();
+    scheduleFavoriteSync();
     broadcast();
     return item.favorite;
   });
@@ -1431,7 +2228,10 @@ app.whenReady().then(() => {
     item.favorite = true;
     item.favoriteName = favoriteName;
     item.favoriteCategory = favoriteCategory;
+    item.favoriteUpdatedAt = new Date().toISOString();
+    item.favoriteDeletedAt = '';
     saveHistory();
+    scheduleFavoriteSync();
     broadcast();
     return {
       favorite: item.favorite,
@@ -1456,11 +2256,63 @@ app.whenReady().then(() => {
     setCapturePaused(Boolean(paused));
     return Boolean(paused);
   });
+  ipcMain.handle('item:create-favorite', async (_event, { text, imageDataUrl, name, category }) => {
+    const sig = hash((text || imageDataUrl || '') + Date.now());
+    let imagePath = '';
+    let thumbnailPath = '';
+    let imageSize = null;
+    let kind = 'text';
+    if (imageDataUrl) {
+      kind = 'image';
+      const buf = dataUrlToBuffer(imageDataUrl);
+      if (buf) {
+        const img = nativeImage.createFromBuffer(buf);
+        const assets = writeImageAssets(sig, img);
+        imagePath = assets.imagePath;
+        thumbnailPath = assets.thumbnailPath;
+        imageSize = img.getSize();
+      }
+    }
+    const favName = (name || '').trim().slice(0, 80);
+    const favCategory = (category || '默认').trim().slice(0, 40) || '默认';
+    const item = {
+      id: sig,
+      signature: sig,
+      kind,
+      title: favName || (text ? text.slice(0, 80) : '图片'),
+      text: text || '',
+      html: '',
+      imagePath,
+      thumbnailPath,
+      imageSize,
+      createdAt: new Date().toISOString(),
+      usedAt: new Date().toISOString(),
+      source: 'manual',
+      tags: inferTags(text || '', kind),
+      favorite: true,
+      favoriteName: favName,
+      favoriteCategory: favCategory,
+      favoriteUpdatedAt: new Date().toISOString(),
+      favoriteDeletedAt: ''
+    };
+    history = [item, ...history].slice(0, MAX_ITEMS);
+    saveHistory();
+    scheduleFavoriteSync();
+    broadcast();
+    return item.id;
+  });
+
   ipcMain.handle('history:clear', () => {
     const removable = history.filter((item) => !pinnedIds.has(item.id));
+    removable.forEach((item) => {
+      if (!item.favorite) return;
+      item.favorite = false;
+      item.favoriteDeletedAt = new Date().toISOString();
+    });
     moveItemsToTrash(removable, 'clear');
     history = history.filter((item) => pinnedIds.has(item.id));
     saveHistory();
+    scheduleFavoriteSync();
     broadcast();
     return removable.length;
   });
@@ -1480,9 +2332,20 @@ app.on('window-all-closed', (event) => {
   if (!app.isQuitting) event.preventDefault();
 });
 
-app.on('before-quit', () => {
+app.on('before-quit', async (event) => {
+  if (!didRunBeforeQuitSync && settings.favoriteSync?.enabled && decryptSecret(settings.favoriteSync?.token)) {
+    event.preventDefault();
+    didRunBeforeQuitSync = true;
+    clearTimeout(favoriteSyncTimer);
+    await syncFavoritesNow({ broadcastAfter: false }).catch((error) => {
+      console.error('[favorite-sync:quit]', error);
+    });
+    app.quit();
+    return;
+  }
   app.isQuitting = true;
   globalShortcut.unregisterAll();
   clearTimeout(pollTimer);
+  clearTimeout(favoriteSyncTimer);
   if (copyMonitorProcess) copyMonitorProcess.kill();
 });

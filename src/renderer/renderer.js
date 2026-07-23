@@ -1,7 +1,12 @@
+const savedFilter = localStorage.getItem('clipFilter');
+const savedFavoriteCategory = localStorage.getItem('clipFavoriteCategory');
+const filterOrder = ['all', 'text', 'code', 'link', 'image', 'favorite'];
+const RENDER_PAGE_SIZE = 150;
+
 const state = {
   items: [],
-  filter: 'all',
-  favoriteCategory: 'all',
+  filter: filterOrder.includes(savedFilter) ? savedFilter : 'all',
+  favoriteCategory: savedFavoriteCategory || 'all',
   query: '',
   selected: new Set(),
   focusedId: '',
@@ -12,17 +17,18 @@ const state = {
   detailId: null,
   imageFitMode: 'fit',
   groupImageIndex: 0,
-  contextMenuId: null
+  contextMenuId: null,
+  categoryContextMenuTarget: null,
+  renderLimit: RENDER_PAGE_SIZE
 };
 
 let imageClickTimer;
-let imageWarmupToken = 0;
+let imageWarmupRun = 0;
 let middlePan = null;
 let middlePanFrame = 0;
 let scrollIdleTimer = 0;
 let clickSelectionSnapshot = null;
 
-const filterOrder = ['all', 'text', 'code', 'link', 'image', 'favorite'];
 const MAX_WARMUP_THUMBNAILS = 36;
 
 const els = {
@@ -58,6 +64,13 @@ const els = {
   shortcutTwo: document.querySelector('#shortcutTwo'),
   launchAtLogin: document.querySelector('#launchAtLogin'),
   defaultView: document.querySelector('#defaultView'),
+  favoriteSyncEnabled: document.querySelector('#favoriteSyncEnabled'),
+  favoriteSyncLoginState: document.querySelector('#favoriteSyncLoginState'),
+  favoriteSyncLastSynced: document.querySelector('#favoriteSyncLastSynced'),
+  favoriteSyncLogin: document.querySelector('#favoriteSyncLogin'),
+  favoriteSyncLogout: document.querySelector('#favoriteSyncLogout'),
+  favoriteSyncNow: document.querySelector('#favoriteSyncNow'),
+  favoriteSyncStatus: document.querySelector('#favoriteSyncStatus'),
   settingsHint: document.querySelector('#settingsHint'),
   settingsSave: document.querySelector('#settingsSave'),
   favoriteCategories: document.querySelector('#favoriteCategories'),
@@ -68,7 +81,24 @@ const els = {
   newFavoriteCategoryWrap: document.querySelector('#newFavoriteCategoryWrap'),
   newFavoriteCategory: document.querySelector('#newFavoriteCategory'),
   newFavoriteCategoryBtn: document.querySelector('#newFavoriteCategoryBtn'),
-  favoriteSave: document.querySelector('#favoriteSave')
+  favoriteSave: document.querySelector('#favoriteSave'),
+  newFavoriteBtn: document.querySelector('#newFavoriteBtn'),
+  emptyNewFavoriteBtn: document.querySelector('#emptyNewFavoriteBtn'),
+  createFavoriteOverlay: document.querySelector('#createFavoriteOverlay'),
+  createFavoriteClose: document.querySelector('#createFavoriteClose'),
+  createFavoriteText: document.querySelector('#createFavoriteText'),
+  createFavoriteTextPane: document.querySelector('#createFavoriteTextPane'),
+  createFavoriteImagePane: document.querySelector('#createFavoriteImagePane'),
+  createFavoriteImage: document.querySelector('#createFavoriteImage'),
+  imageUploadLabel: document.querySelector('#imageUploadLabel'),
+  imageUploadHint: document.querySelector('#imageUploadHint'),
+  imagePreview: document.querySelector('#imagePreview'),
+  createFavoriteName: document.querySelector('#createFavoriteName'),
+  createFavoriteCategory: document.querySelector('#createFavoriteCategory'),
+  createNewCategoryWrap: document.querySelector('#createNewCategoryWrap'),
+  createNewCategory: document.querySelector('#createNewCategory'),
+  createNewCategoryBtn: document.querySelector('#createNewCategoryBtn'),
+  createFavoriteSave: document.querySelector('#createFavoriteSave')
 };
 
 function formatTime(value) {
@@ -172,9 +202,11 @@ function moveFocus(offset) {
 
 function setFilter(filter) {
   state.filter = filter;
-  if (filter !== 'favorite') state.favoriteCategory = 'all';
   state.focusedId = '';
   state.keyboardFocusVisible = false;
+  state.renderLimit = RENDER_PAGE_SIZE;
+  localStorage.setItem('clipFilter', state.filter);
+  localStorage.setItem('clipFavoriteCategory', state.favoriteCategory);
   closeContextMenu();
   render();
   scrollFocusedIntoView();
@@ -188,8 +220,10 @@ function moveFilter(offset) {
 
 function render() {
   const items = visibleItems();
+  state.filteredCount = items.length;
+  const pageItems = items.slice(0, state.renderLimit);
   const favoriteTotal = state.items.filter((item) => item.favorite).length;
-  ensureFocusedItem(items);
+  ensureFocusedItem(pageItems);
   els.countText.textContent = state.filter === 'favorite' ? `${favoriteTotal} 收藏` : `${state.items.length} 记录`;
   els.sectionTitle.textContent = state.filter === 'favorite' ? '我的收藏' : '最近使用';
   els.emptyTitle.textContent = state.filter === 'favorite' ? '还没有这个分类的收藏' : '复制任意内容后会出现在这里';
@@ -198,6 +232,9 @@ function render() {
     : '文本、代码、链接和图片都会被整理成适合 AI 使用的片段。';
   updateSelectionControls();
   renderFavoriteCategories();
+  const isFavoriteFilter = state.filter === 'favorite';
+  els.newFavoriteBtn.hidden = !isFavoriteFilter;
+  els.emptyNewFavoriteBtn.hidden = !(isFavoriteFilter && items.length === 0);
   els.empty.hidden = items.length > 0;
   els.items.hidden = items.length === 0;
   els.items.classList.toggle('list-view', state.view === 'list');
@@ -209,7 +246,7 @@ function render() {
     button.classList.toggle('active', button.dataset.filter === state.filter);
   });
 
-  els.items.innerHTML = items
+  els.items.innerHTML = pageItems
     .map((item) => (state.view === 'list' ? renderListItem(item) : renderGalleryItem(item)))
     .join('');
 }
@@ -242,6 +279,60 @@ function renderFavoriteCategories() {
   ].join('');
 }
 
+async function renameFavoriteCategory(category) {
+  if (!category || category === '默认') return;
+  const affected = state.items.filter((item) => item.favorite && (item.favoriteCategory || '默认') === category);
+  const nextName = normalizeText(prompt(`重命名分类"${category}"为：`, category) || '').slice(0, 40);
+  if (!nextName || nextName === category) return;
+  await Promise.all(affected.map((item) => {
+    item.favoriteCategory = nextName;
+    return window.clipAPI.updateFavorite(item.id, { favoriteName: item.favoriteName || '', favoriteCategory: nextName });
+  }));
+  if (state.favoriteCategory === category) {
+    state.favoriteCategory = nextName;
+    localStorage.setItem('clipFavoriteCategory', state.favoriteCategory);
+  }
+  render();
+}
+
+async function deleteFavoriteCategory(category) {
+  if (!category || category === '默认') return;
+  const affected = state.items.filter((item) => item.favorite && (item.favoriteCategory || '默认') === category);
+  if (!affected.length) return;
+  if (!confirm(`删除分类"${category}"？里面的 ${affected.length} 条收藏会移到"默认"分类，收藏本身不会被删除。`)) return;
+  await Promise.all(affected.map((item) => {
+    item.favoriteCategory = '默认';
+    return window.clipAPI.updateFavorite(item.id, { favoriteName: item.favoriteName || '', favoriteCategory: '默认' });
+  }));
+  if (state.favoriteCategory === category) {
+    state.favoriteCategory = 'all';
+    localStorage.setItem('clipFavoriteCategory', state.favoriteCategory);
+  }
+  render();
+}
+
+function openCategoryContextMenu(category, x, y) {
+  state.contextMenuId = null;
+  state.categoryContextMenuTarget = category;
+  els.contextMenu.innerHTML = `
+    <button data-category-action="rename">重命名</button>
+    <button class="danger" data-category-action="delete">删除</button>
+  `;
+  els.contextMenu.hidden = false;
+  els.contextMenuBackdrop.hidden = false;
+  els.contextMenu.style.left = `${x}px`;
+  els.contextMenu.style.top = `${y}px`;
+
+  requestAnimationFrame(() => {
+    const rect = els.contextMenu.getBoundingClientRect();
+    const margin = 10;
+    const left = Math.min(Math.max(margin, x), window.innerWidth - rect.width - margin);
+    const top = Math.min(Math.max(margin, y), window.innerHeight - rect.height - margin);
+    els.contextMenu.style.left = `${left}px`;
+    els.contextMenu.style.top = `${top}px`;
+  });
+}
+
 function collectThumbnailUrls(items) {
   const urls = [];
   items.forEach((item) => {
@@ -255,18 +346,18 @@ function collectThumbnailUrls(items) {
 
 function warmupThumbnailCache(items) {
   if (document.hidden) return;
-  const token = ++imageWarmupToken;
+  const run = ++imageWarmupRun;
   const urls = collectThumbnailUrls(items.slice(0, MAX_WARMUP_THUMBNAILS));
   let index = 0;
   const loadNext = (deadline) => {
-    while ((deadline ? deadline.timeRemaining() > 2 : true) && token === imageWarmupToken && index < urls.length) {
+    while ((deadline ? deadline.timeRemaining() > 2 : true) && run === imageWarmupRun && index < urls.length) {
       const img = new Image();
       img.decoding = 'async';
       img.src = urls[index];
       index += 1;
       if (deadline) break;
     }
-    if (token === imageWarmupToken && index < urls.length) {
+    if (run === imageWarmupRun && index < urls.length) {
       if (typeof requestIdleCallback !== 'undefined') {
         requestIdleCallback(loadNext, { timeout: 2000 });
       } else {
@@ -381,7 +472,6 @@ function renderListItem(item) {
       <div class="row-main">${mainContent}</div>
       <div class="row-actions">
         <button class="icon-action" data-action="copy" title="复制回系统剪贴板">⧉</button>
-        <button class="icon-action star ${item.favorite ? 'on' : ''}" data-action="favorite" title="收藏">★</button>
         <button class="more-btn" data-action="menu" title="更多">…</button>
       </div>
     </article>
@@ -500,6 +590,7 @@ function renderImageGroupDetail() {
 
 function closeContextMenu() {
   state.contextMenuId = null;
+  state.categoryContextMenuTarget = null;
   els.contextMenu.hidden = true;
   els.contextMenu.innerHTML = '';
   els.contextMenuBackdrop.hidden = true;
@@ -515,6 +606,7 @@ function openContextMenu(id, x, y) {
     ? `
       <button data-action="copy-selection">复制选中组合</button>
       <button data-action="paste-selection">复制选中组合并粘贴</button>
+      <button class="danger" data-action="delete-selection">删除选中的 ${state.selected.size} 条</button>
       <div class="context-separator"></div>
     `
     : '';
@@ -566,6 +658,10 @@ async function runContextAction(action, id) {
           : `已复制组合，${result.count} 条`;
       setTimeout(() => (els.status.textContent = '本地保存，不上传'), 2200);
     }
+    return;
+  }
+  if (action === 'delete-selection') {
+    await deleteSelectedItems();
     return;
   }
   if (action === 'view') openDetail(id);
@@ -673,6 +769,48 @@ function toggleImageFitMode() {
   setImageFitMode(state.imageFitMode === 'fit' ? 'actual' : 'fit');
 }
 
+function formatSyncTime(value) {
+  if (!value) return '';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  const diff = Date.now() - date.getTime();
+  if (diff < 60_000) return '刚刚';
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`;
+  return date.toLocaleString('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
+
+function updateFavoriteSyncStatus(sync = {}) {
+  if (!els.favoriteSyncStatus) return;
+  const loggedIn = Boolean(sync.loggedIn);
+  const loginAvailable = Boolean(sync.loginAvailable);
+  els.favoriteSyncLoginState.textContent = loggedIn ? '已登录 GitHub' : '未登录 GitHub';
+  els.favoriteSyncEnabled.checked = Boolean(sync.enabled);
+  els.favoriteSyncEnabled.disabled = !loggedIn;
+  els.favoriteSyncLogin.hidden = loggedIn;
+  els.favoriteSyncLogin.disabled = !loginAvailable;
+  els.favoriteSyncLogout.hidden = !loggedIn;
+  els.favoriteSyncNow.disabled = !loggedIn || !sync.enabled || sync.status === 'syncing';
+
+  if (!loggedIn) {
+    els.favoriteSyncStatus.textContent = loginAvailable ? '未登录' : '当前版本未启用 GitHub 登录';
+    els.favoriteSyncLastSynced.textContent = '从未同步';
+    return;
+  }
+
+  const labels = {
+    syncing: '正在同步...',
+    synced: '已同步',
+    error: '同步失败',
+    idle: sync.enabled ? '已开启' : '已关闭'
+  };
+  els.favoriteSyncStatus.textContent = labels[sync.status] || labels.idle;
+  if (sync.status === 'error' && sync.lastError) {
+    els.favoriteSyncStatus.textContent = '同步失败';
+  }
+  els.favoriteSyncLastSynced.textContent = formatSyncTime(sync.lastSyncedAt) || '从未同步';
+}
+
 function moveGroupImage(offset) {
   const item = state.detailId ? findItem(state.detailId) : null;
   if (!item?.groupImages?.length) return;
@@ -687,6 +825,7 @@ async function openSettings() {
   els.shortcutTwo.value = displayShortcut(current.shortcuts?.[1] || '');
   els.launchAtLogin.checked = Boolean(current.launchAtLogin);
   els.defaultView.value = current.defaultView || 'list';
+  updateFavoriteSyncStatus(current.favoriteSync);
   els.settingsHint.textContent = '格式示例：Option+Space、Command+Shift+V、Command+Option+C';
   els.settingsOverlay.hidden = false;
 }
@@ -741,6 +880,8 @@ async function saveFavoriteEditor() {
   applyFavoriteMetaLocally(id, favoriteName, favoriteCategory);
   state.filter = 'favorite';
   state.favoriteCategory = favoriteCategory;
+  localStorage.setItem('clipFilter', state.filter);
+  localStorage.setItem('clipFavoriteCategory', state.favoriteCategory);
   state.focusedId = id;
   state.keyboardFocusVisible = false;
   closeFavoriteEditor();
@@ -751,6 +892,8 @@ async function saveFavoriteEditor() {
   const latestItems = await window.clipAPI.getHistory();
   state.filter = 'favorite';
   state.favoriteCategory = favoriteCategory;
+  localStorage.setItem('clipFilter', state.filter);
+  localStorage.setItem('clipFavoriteCategory', state.favoriteCategory);
   state.focusedId = id;
   state.keyboardFocusVisible = false;
   setItems(latestItems);
@@ -974,12 +1117,22 @@ document.querySelectorAll('.filter').forEach((button) => {
   });
 });
 
+els.favoriteCategories.addEventListener('contextmenu', (event) => {
+  const button = event.target.closest('[data-favorite-category]');
+  if (!button || button.dataset.favoriteCategory === '__all__' || button.dataset.favoriteCategory === '默认') return;
+  event.preventDefault();
+  openCategoryContextMenu(button.dataset.favoriteCategory, event.clientX, event.clientY);
+});
+
 els.favoriteCategories.addEventListener('click', (event) => {
   const button = event.target.closest('[data-favorite-category]');
   if (!button) return;
   state.favoriteCategory = button.dataset.favoriteCategory === '__all__' ? 'all' : button.dataset.favoriteCategory || 'all';
   state.focusedId = '';
   state.keyboardFocusVisible = false;
+  state.renderLimit = RENDER_PAGE_SIZE;
+  localStorage.setItem('clipFilter', state.filter);
+  localStorage.setItem('clipFavoriteCategory', state.favoriteCategory);
   render();
 });
 
@@ -993,12 +1146,14 @@ document.querySelectorAll('.view-mode').forEach((button) => {
 
 els.search.addEventListener('input', (event) => {
   state.query = event.target.value;
+  state.renderLimit = RENDER_PAGE_SIZE;
   render();
 });
 
 els.clearSearch.addEventListener('click', () => {
   els.search.value = '';
   state.query = '';
+  state.renderLimit = RENDER_PAGE_SIZE;
   render();
 });
 
@@ -1068,6 +1223,19 @@ els.items.addEventListener('contextmenu', (event) => {
 });
 
 els.items.addEventListener('scroll', markListScrolling, { passive: true });
+
+let scrollLoadMoreTimer = null;
+els.items.addEventListener('scroll', () => {
+  if (state.renderLimit >= (state.filteredCount || 0)) return;
+  clearTimeout(scrollLoadMoreTimer);
+  scrollLoadMoreTimer = setTimeout(() => {
+    const nearBottom = els.items.scrollTop + els.items.clientHeight >= els.items.scrollHeight - 600;
+    if (nearBottom && state.renderLimit < state.filteredCount) {
+      state.renderLimit += RENDER_PAGE_SIZE;
+      render();
+    }
+  }, 80);
+}, { passive: true });
 
 els.items.addEventListener('mousedown', (event) => {
   startMiddlePan(event);
@@ -1148,6 +1316,14 @@ els.contextMenu.addEventListener('click', async (event) => {
   const button = event.target.closest('button');
   if (!button) return;
   event.stopPropagation();
+  if (state.categoryContextMenuTarget) {
+    const category = state.categoryContextMenuTarget;
+    const categoryAction = button.dataset.categoryAction;
+    closeContextMenu();
+    if (categoryAction === 'rename') await renameFavoriteCategory(category);
+    if (categoryAction === 'delete') await deleteFavoriteCategory(category);
+    return;
+  }
   const id = state.contextMenuId;
   closeContextMenu();
   await runContextAction(button.dataset.action, id);
@@ -1222,7 +1398,10 @@ els.settingsSave.addEventListener('click', async () => {
   const result = await window.clipAPI.saveSettings({
     shortcuts,
     launchAtLogin: els.launchAtLogin.checked,
-    defaultView: els.defaultView.value
+    defaultView: els.defaultView.value,
+    favoriteSync: {
+      enabled: els.favoriteSyncEnabled.checked
+    }
   });
   if (result.failedShortcuts?.length) {
     els.settingsHint.textContent = `这些快捷键注册失败：${result.failedShortcuts.map(displayShortcut).join('、')}`;
@@ -1230,11 +1409,67 @@ els.settingsSave.addEventListener('click', async () => {
   }
   els.shortcutOne.value = displayShortcut(result.settings.shortcuts?.[0] || '');
   els.shortcutTwo.value = displayShortcut(result.settings.shortcuts?.[1] || '');
+  updateFavoriteSyncStatus(result.settings.favoriteSync);
   els.settingsHint.textContent = `已保存：${result.settings.shortcuts.map(displayShortcut).join('、')}`;
   state.view = result.settings.defaultView || state.view;
   localStorage.setItem('clipView', state.view);
   render();
   setTimeout(closeSettings, 450);
+});
+
+els.favoriteSyncLogin.addEventListener('click', async () => {
+  if (els.favoriteSyncLogin.disabled) {
+    els.settingsHint.textContent = '当前版本未启用 GitHub 登录';
+    return;
+  }
+  els.favoriteSyncLogin.disabled = true;
+  els.favoriteSyncStatus.textContent = '正在登录...';
+  try {
+    const result = await window.clipAPI.loginFavorites();
+    updateFavoriteSyncStatus(result.settings.favoriteSync);
+    els.settingsHint.textContent = '已登录 GitHub，收藏会自动同步';
+  } catch (error) {
+    els.favoriteSyncStatus.textContent = '登录失败';
+    els.settingsHint.textContent = error?.message || '登录失败，请稍后再试';
+  } finally {
+    els.favoriteSyncLogin.disabled = false;
+  }
+});
+
+els.favoriteSyncLogout.addEventListener('click', async () => {
+  const result = await window.clipAPI.logoutFavorites();
+  updateFavoriteSyncStatus(result.settings.favoriteSync);
+  els.settingsHint.textContent = '已退出登录';
+});
+
+els.favoriteSyncEnabled.addEventListener('change', async () => {
+  const result = await window.clipAPI.saveSettings({
+    shortcuts: [els.shortcutOne.value, els.shortcutTwo.value].map(saveShortcut).filter(Boolean),
+    launchAtLogin: els.launchAtLogin.checked,
+    defaultView: els.defaultView.value,
+    favoriteSync: {
+      enabled: els.favoriteSyncEnabled.checked
+    }
+  });
+  updateFavoriteSyncStatus(result.settings.favoriteSync);
+  els.settingsHint.textContent = els.favoriteSyncEnabled.checked ? '自动同步已开启' : '自动同步已关闭';
+});
+
+els.favoriteSyncNow.addEventListener('click', async () => {
+  els.favoriteSyncNow.disabled = true;
+  els.favoriteSyncStatus.textContent = '同步中...';
+  try {
+    const result = await window.clipAPI.syncFavorites();
+    if (result.settings?.favoriteSync) {
+      updateFavoriteSyncStatus(result.settings.favoriteSync);
+    }
+    els.settingsHint.textContent = result.message || '收藏已同步';
+  } catch (error) {
+    els.favoriteSyncStatus.textContent = '同步失败';
+    els.settingsHint.textContent = error?.message || '同步失败，请检查网络';
+  } finally {
+    els.favoriteSyncNow.disabled = false;
+  }
 });
 
 els.detailClose.addEventListener('click', closeDetail);
@@ -1286,6 +1521,7 @@ els.detailCopy.addEventListener('click', async () => {
     await window.clipAPI.copyItem(state.detailId, { hideAfterCopy: false, pasteAfterCopy: false });
     els.status.textContent = '详情内容已复制';
   }
+  closeDetail();
   await window.clipAPI.hideWindow();
   setTimeout(() => (els.status.textContent = '本地保存，不上传'), 1800);
 });
@@ -1377,7 +1613,7 @@ document.addEventListener('keydown', (event) => {
 });
 
 document.addEventListener('visibilitychange', () => {
-  imageWarmupToken += 1;
+  imageWarmupRun += 1;
   if (!document.hidden) warmupThumbnailCache(visibleItems());
 });
 
@@ -1388,6 +1624,8 @@ window.clipAPI.onCapturePaused((paused) => {
   render();
 });
 window.clipAPI.onOpenSettings(openSettings);
+window.clipAPI.onWindowShowed(() => { if (!els.detailOverlay.hidden) closeDetail(); });
+window.clipAPI.onFavoriteSyncStatus(updateFavoriteSyncStatus);
 
 window.clipAPI.getSettings().then((settings) => {
   if (!localStorage.getItem('clipView')) state.view = settings.defaultView || 'list';
@@ -1395,3 +1633,108 @@ window.clipAPI.getSettings().then((settings) => {
 });
 window.clipAPI.getHistory().then(setItems);
 window.clipAPI.getTrashCount().then(updateTrashButton);
+
+// ── 新建收藏 ──────────────────────────────────────────────────
+let createFavoriteTab = 'text';
+let createFavoriteImageDataUrl = null;
+
+function openCreateFavorite() {
+  // 重置状态
+  createFavoriteTab = 'text';
+  createFavoriteImageDataUrl = null;
+  els.createFavoriteText.value = '';
+  els.createFavoriteName.value = '';
+  els.imagePreview.hidden = true;
+  els.imagePreview.src = '';
+  els.imageUploadHint.hidden = false;
+  els.createFavoriteImage.value = '';
+  els.createFavoriteTextPane.hidden = false;
+  els.createFavoriteImagePane.hidden = true;
+  els.createNewCategoryWrap.hidden = true;
+  els.createNewCategory.value = '';
+  document.querySelectorAll('.create-tab').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.tab === 'text');
+  });
+  // 填充分类下拉
+  const cats = ['默认', ...favoriteCategories().filter((c) => c !== '默认')];
+  els.createFavoriteCategory.innerHTML = cats
+    .map((c) => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`)
+    .join('') + '<option value="__new__">+ 新建分类...</option>';
+  els.createFavoriteOverlay.hidden = false;
+  els.createFavoriteText.focus();
+}
+
+function closeCreateFavorite() {
+  els.createFavoriteOverlay.hidden = true;
+}
+
+document.querySelectorAll('.create-tab').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    createFavoriteTab = btn.dataset.tab;
+    document.querySelectorAll('.create-tab').forEach((b) => b.classList.toggle('active', b === btn));
+    els.createFavoriteTextPane.hidden = createFavoriteTab !== 'text';
+    els.createFavoriteImagePane.hidden = createFavoriteTab !== 'image';
+  });
+});
+
+els.createFavoriteImage.addEventListener('change', () => {
+  const file = els.createFavoriteImage.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = (e) => {
+    createFavoriteImageDataUrl = e.target.result;
+    els.imagePreview.src = createFavoriteImageDataUrl;
+    els.imagePreview.hidden = false;
+    els.imageUploadHint.hidden = true;
+  };
+  reader.readAsDataURL(file);
+});
+
+els.imageUploadLabel.addEventListener('dragover', (e) => { e.preventDefault(); els.imageUploadLabel.classList.add('drag-over'); });
+els.imageUploadLabel.addEventListener('dragleave', () => els.imageUploadLabel.classList.remove('drag-over'));
+els.imageUploadLabel.addEventListener('drop', (e) => {
+  e.preventDefault();
+  els.imageUploadLabel.classList.remove('drag-over');
+  const file = e.dataTransfer.files[0];
+  if (!file || !file.type.startsWith('image/')) return;
+  const reader = new FileReader();
+  reader.onload = (ev) => {
+    createFavoriteImageDataUrl = ev.target.result;
+    els.imagePreview.src = createFavoriteImageDataUrl;
+    els.imagePreview.hidden = false;
+    els.imageUploadHint.hidden = true;
+  };
+  reader.readAsDataURL(file);
+});
+
+els.createFavoriteCategory.addEventListener('change', () => {
+  const isNew = els.createFavoriteCategory.value === '__new__';
+  els.createNewCategoryWrap.hidden = !isNew;
+  if (isNew) els.createNewCategory.focus();
+});
+
+els.createNewCategoryBtn.addEventListener('click', () => {
+  els.createNewCategoryWrap.hidden = false;
+  els.createNewCategory.focus();
+});
+
+els.createFavoriteSave.addEventListener('click', async () => {
+  const text = createFavoriteTab === 'text' ? els.createFavoriteText.value.trim() : '';
+  const imageDataUrl = createFavoriteTab === 'image' ? createFavoriteImageDataUrl : null;
+  if (!text && !imageDataUrl) {
+    els.createFavoriteText.focus();
+    return;
+  }
+  let category = els.createFavoriteCategory.value;
+  if (category === '__new__') category = els.createNewCategory.value.trim() || '默认';
+  const name = els.createFavoriteName.value.trim();
+  els.createFavoriteSave.disabled = true;
+  await window.clipAPI.createFavorite({ text, imageDataUrl, name, category });
+  els.createFavoriteSave.disabled = false;
+  closeCreateFavorite();
+});
+
+els.createFavoriteClose.addEventListener('click', closeCreateFavorite);
+els.createFavoriteOverlay.addEventListener('click', (e) => { if (e.target === els.createFavoriteOverlay) closeCreateFavorite(); });
+els.newFavoriteBtn.addEventListener('click', openCreateFavorite);
+els.emptyNewFavoriteBtn.addEventListener('click', openCreateFavorite);

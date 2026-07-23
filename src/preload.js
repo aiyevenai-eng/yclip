@@ -19,6 +19,9 @@ contextBridge.exposeInMainWorld('clipAPI', {
   restoreTrash: () => ipcRenderer.invoke('trash:restore'),
   getSettings: () => ipcRenderer.invoke('settings:get'),
   saveSettings: (settings) => ipcRenderer.invoke('settings:save', settings),
+  syncFavorites: () => ipcRenderer.invoke('favorites:sync-now'),
+  loginFavorites: () => ipcRenderer.invoke('favorites:login'),
+  logoutFavorites: () => ipcRenderer.invoke('favorites:logout'),
   onHistoryChanged: (callback) => {
     ipcRenderer.on('history:changed', (_event, items) => callback(items));
   },
@@ -30,5 +33,12 @@ contextBridge.exposeInMainWorld('clipAPI', {
   },
   onOpenSettings: (callback) => {
     ipcRenderer.on('settings:open', () => callback());
-  }
+  },
+  onWindowShowed: (callback) => {
+    ipcRenderer.on('window:showed', () => callback());
+  },
+  onFavoriteSyncStatus: (callback) => {
+    ipcRenderer.on('favorites:sync-status', (_event, status) => callback(status));
+  },
+  createFavorite: (data) => ipcRenderer.invoke('item:create-favorite', data)
 });

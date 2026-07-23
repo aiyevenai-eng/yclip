@@ -37,6 +37,7 @@
               <h1 id="sectionTitle">最近使用</h1>
               <div class="section-tools">
                 <span id="countText">0 记录</span>
+                <button id="newFavoriteBtn" class="new-favorite-btn" hidden>＋ 新建</button>
                 <div class="view-toggle" aria-label="view mode">
                   <button class="view-mode active" data-view="list">List</button>
                   <button class="view-mode" data-view="gallery">Gallery</button>
@@ -49,6 +50,7 @@
               <div class="empty-icon">⌘</div>
               <h2 id="emptyTitle">复制任意内容后会出现在这里</h2>
               <p id="emptyDesc">文本、代码、链接和图片都会被整理成适合 AI 使用的片段。</p>
+              <button id="emptyNewFavoriteBtn" class="primary new-favorite-entry-btn" hidden>＋ 新建收藏</button>
             </div>
           </section>
         </section>
@@ -107,6 +109,34 @@
                 <option value="gallery">Gallery</option>
               </select>
             </label>
+            <div class="settings-divider"></div>
+            <section class="cloud-sync-card" aria-label="收藏云同步">
+              <div class="cloud-sync-head">
+                <div>
+                  <strong>☁ 收藏云同步</strong>
+                  <span id="favoriteSyncLoginState">未登录 GitHub</span>
+                </div>
+                <label class="sync-switch">
+                  <input id="favoriteSyncEnabled" type="checkbox" />
+                  <span>自动同步</span>
+                </label>
+              </div>
+              <dl class="sync-state-list">
+                <div>
+                  <dt>同步状态</dt>
+                  <dd id="favoriteSyncStatus">未登录</dd>
+                </div>
+                <div>
+                  <dt>最后同步</dt>
+                  <dd id="favoriteSyncLastSynced">从未同步</dd>
+                </div>
+              </dl>
+              <div class="sync-actions">
+                <button id="favoriteSyncLogin" class="primary" type="button">登录 GitHub</button>
+                <button id="favoriteSyncLogout" class="secondary" type="button" hidden>退出登录</button>
+                <button id="favoriteSyncNow" class="secondary" type="button">立即同步</button>
+              </div>
+            </section>
             <p id="settingsHint" class="settings-hint">格式示例：Alt+Space、CommandOrControl+Shift+V、Command+Option+C</p>
           </div>
           <footer class="settings-footer">
@@ -143,6 +173,51 @@
           </div>
           <footer class="favorite-footer">
             <button id="favoriteSave" class="primary">保存收藏</button>
+          </footer>
+        </article>
+      </section>
+      <section id="createFavoriteOverlay" class="favorite-overlay" hidden>
+        <article class="favorite-panel create-favorite-panel">
+          <header class="favorite-head">
+            <div>
+              <strong>新建收藏</strong>
+              <span>直接输入内容保存</span>
+            </div>
+            <button id="createFavoriteClose" class="icon-btn" title="关闭">×</button>
+          </header>
+          <div class="favorite-body">
+            <div class="create-favorite-tabs">
+              <button class="create-tab active" data-tab="text">文本</button>
+              <button class="create-tab" data-tab="image">图片</button>
+            </div>
+            <div id="createFavoriteTextPane" class="create-pane">
+              <textarea id="createFavoriteText" placeholder="在这里输入要收藏的文本内容..." rows="6"></textarea>
+            </div>
+            <div id="createFavoriteImagePane" class="create-pane" hidden>
+              <label class="image-upload-area" id="imageUploadLabel">
+                <input type="file" id="createFavoriteImage" accept="image/*" hidden />
+                <span id="imageUploadHint">点击或拖拽图片到这里</span>
+                <img id="imagePreview" hidden />
+              </label>
+            </div>
+            <label class="setting-row">
+              <span>名称（可选）</span>
+              <input id="createFavoriteName" placeholder="例如：常用提示词" />
+            </label>
+            <label class="setting-row">
+              <span>分类</span>
+              <select id="createFavoriteCategory"></select>
+            </label>
+            <div id="createNewCategoryWrap" class="new-favorite-category" hidden>
+              <label class="setting-row">
+                <span>新建分类</span>
+                <input id="createNewCategory" placeholder="例如：提示词" />
+              </label>
+            </div>
+            <button id="createNewCategoryBtn" class="secondary favorite-new-category" type="button">+ 新建分类</button>
+          </div>
+          <footer class="favorite-footer">
+            <button id="createFavoriteSave" class="primary">保存到收藏</button>
           </footer>
         </article>
       </section>

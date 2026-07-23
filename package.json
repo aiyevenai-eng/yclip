@@ -6,7 +6,7 @@
   "scripts": {
     "start": "electron .",
     "dev": "electron .",
-    "pack": "electron-builder --dir",
+    "pack": "electron-builder --dir && codesign --force --deep --sign - release/mac-arm64/yclip.app",
     "dist": "electron-builder --mac dmg zip"
   },
   "keywords": [
@@ -35,7 +35,8 @@
     },
     "files": [
       "src/**/*",
-      "package.json"
+      "package.json",
+      "github-oauth.json"
     ],
     "directories": {
       "output": "release"
