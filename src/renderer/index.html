@@ -137,6 +137,51 @@
                 <button id="favoriteSyncNow" class="secondary" type="button">立即同步</button>
               </div>
             </section>
+            <div class="settings-divider"></div>
+            <section class="cloud-sync-card lan-sync-card" aria-label="局域网同步">
+              <div class="cloud-sync-head">
+                <div>
+                  <strong>局域网同步</strong>
+                  <span id="lanSyncDeviceState">未开启</span>
+                </div>
+                <label class="sync-switch">
+                  <input id="lanSyncEnabled" type="checkbox" />
+                  <span>开启</span>
+                </label>
+              </div>
+              <dl class="sync-state-list">
+                <div>
+                  <dt>本机</dt>
+                  <dd id="lanSyncLocalInfo">—</dd>
+                </div>
+                <div>
+                  <dt>配对码</dt>
+                  <dd id="lanSyncPin">—</dd>
+                </div>
+                <div>
+                  <dt>连接状态</dt>
+                  <dd id="lanSyncStatus">未开启</dd>
+                </div>
+                <div>
+                  <dt>已连接设备</dt>
+                  <dd id="lanSyncPeer">无</dd>
+                </div>
+              </dl>
+              <div class="lan-sync-peers">
+                <div class="lan-sync-peers-head">附近设备</div>
+                <div id="lanSyncPeerList" class="lan-sync-peer-list">暂无发现其他设备</div>
+              </div>
+              <div class="lan-sync-manual">
+                <input id="lanSyncHost" placeholder="手动输入 IP，例如 192.168.1.8" />
+                <input id="lanSyncPinInput" placeholder="对方配对码" maxlength="6" />
+              </div>
+              <div class="sync-actions lan-sync-actions">
+                <button id="lanSyncRefreshPin" class="secondary" type="button">刷新配对码</button>
+                <button id="lanSyncConnect" class="primary" type="button">连接</button>
+                <button id="lanSyncDisconnect" class="secondary" type="button" hidden>断开</button>
+                <button id="lanSyncUnpair" class="secondary" type="button" hidden>取消配对</button>
+              </div>
+            </section>
             <p id="settingsHint" class="settings-hint">格式示例：Alt+Space、CommandOrControl+Shift+V、Command+Option+C</p>
           </div>
           <footer class="settings-footer">

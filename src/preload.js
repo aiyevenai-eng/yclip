@@ -40,5 +40,14 @@ contextBridge.exposeInMainWorld('clipAPI', {
   onFavoriteSyncStatus: (callback) => {
     ipcRenderer.on('favorites:sync-status', (_event, status) => callback(status));
   },
+  getLanSyncStatus: () => ipcRenderer.invoke('lan-sync:status'),
+  setLanSyncEnabled: (enabled) => ipcRenderer.invoke('lan-sync:set-enabled', enabled),
+  connectLanSync: (payload) => ipcRenderer.invoke('lan-sync:connect', payload),
+  disconnectLanSync: () => ipcRenderer.invoke('lan-sync:disconnect'),
+  unpairLanSync: () => ipcRenderer.invoke('lan-sync:unpair'),
+  regenerateLanSyncPin: () => ipcRenderer.invoke('lan-sync:regenerate-pin'),
+  onLanSyncStatus: (callback) => {
+    ipcRenderer.on('lan-sync:status', (_event, status) => callback(status));
+  },
   createFavorite: (data) => ipcRenderer.invoke('item:create-favorite', data)
 });

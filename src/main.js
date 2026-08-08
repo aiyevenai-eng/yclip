@@ -5,6 +5,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { execFile, execFileSync, spawn } = require('child_process');
 const { pathToFileURL } = require('url');
+const { LanSync, DEFAULT_TCP_PORT } = require('./lan-sync');
 
 const MAX_ITEMS = 1000;
 // Clipboard contents can be very expensive to materialize in Electron (a large
@@ -65,6 +66,16 @@ let settings = {
     lastSyncedAt: '',
     status: 'idle',
     lastError: ''
+  },
+  lanSync: {
+    enabled: false,
+    port: DEFAULT_TCP_PORT,
+    deviceId: '',
+    deviceName: '',
+    pairedToken: '',
+    status: 'idle',
+    lastError: '',
+    lastPeer: null
   }
 };
 let registeredShortcuts = [];
@@ -73,6 +84,7 @@ let favoriteSyncInFlight = false;
 let githubLoginInFlight = false;
 let didRunBeforeQuitSync = false;
 let suppressBoundsSaveUntil = 0;
+let lanSyncController = null;
 const MAIN_WINDOW_TOP_LEVEL = 'floating';
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
@@ -811,7 +823,8 @@ function loadSettings() {
       defaultView: parsed.defaultView === 'gallery' ? 'gallery' : 'list',
       windowBounds: normalizeWindowBounds(parsed.windowBounds),
       windowLayouts: normalizeWindowLayouts(parsed.windowLayouts),
-      favoriteSync: normalizeFavoriteSyncSettings(parsed.favoriteSync)
+      favoriteSync: normalizeFavoriteSyncSettings(parsed.favoriteSync),
+      lanSync: normalizeLanSyncSettings(parsed.lanSync)
     };
     if (JSON.stringify(parsed.shortcuts || []) !== JSON.stringify(shortcuts)) saveSettings();
   } catch {
@@ -821,7 +834,8 @@ function loadSettings() {
       defaultView: 'list',
       windowBounds: null,
       windowLayouts: {},
-      favoriteSync: normalizeFavoriteSyncSettings()
+      favoriteSync: normalizeFavoriteSyncSettings(),
+      lanSync: normalizeLanSyncSettings()
     };
   }
 }
@@ -840,6 +854,134 @@ function normalizeFavoriteSyncSettings(value = {}) {
     status: ['idle', 'syncing', 'synced', 'error'].includes(value.status) ? value.status : 'idle',
     lastError: String(value.lastError || '')
   };
+}
+
+function normalizeLanSyncSettings(value = {}) {
+  const port = Number(value.port);
+  const lastPeer = value.lastPeer && typeof value.lastPeer === 'object'
+    ? {
+        deviceId: String(value.lastPeer.deviceId || ''),
+        deviceName: String(value.lastPeer.deviceName || ''),
+        host: String(value.lastPeer.host || ''),
+        port: Number(value.lastPeer.port) || DEFAULT_TCP_PORT
+      }
+    : null;
+  return {
+    enabled: Boolean(value.enabled),
+    port: Number.isFinite(port) && port > 0 ? port : DEFAULT_TCP_PORT,
+    deviceId: String(value.deviceId || '').trim(),
+    deviceName: String(value.deviceName || '').trim(),
+    pairedToken: String(value.pairedToken || ''),
+    status: ['idle', 'listening', 'waiting', 'connecting', 'connected', 'error'].includes(value.status)
+      ? value.status
+      : 'idle',
+    lastError: String(value.lastError || ''),
+    lastPeer
+  };
+}
+
+function broadcastLanSyncStatus(status) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  mainWindow.webContents.send('lan-sync:status', status || lanSyncPublicStatus());
+}
+
+function lanSyncPublicStatus() {
+  return lanSyncController ? lanSyncController.publicStatus() : {
+    enabled: Boolean(settings.lanSync?.enabled),
+    status: settings.lanSync?.status || 'idle',
+    lastError: settings.lanSync?.lastError || '',
+    deviceId: settings.lanSync?.deviceId || '',
+    deviceName: settings.lanSync?.deviceName || '',
+    localAddress: '',
+    port: settings.lanSync?.port || DEFAULT_TCP_PORT,
+    pairingPin: '',
+    paired: Boolean(decryptSecret(settings.lanSync?.pairedToken)),
+    connected: false,
+    peer: settings.lanSync?.lastPeer || null,
+    peers: []
+  };
+}
+
+function serializeLanSyncItem(item) {
+  if (!item || !item.signature) return null;
+  if (item.source === 'lan-sync') return null;
+  if (item.kind === 'imageGroup') return null;
+  const imageBase64 = item.imagePath ? imageBase64FromPath(item.imagePath) : '';
+  return {
+    id: item.id,
+    signature: item.signature,
+    kind: item.kind,
+    title: item.title || '',
+    text: item.text || '',
+    html: item.html || '',
+    groupText: item.groupText || '',
+    createdAt: item.createdAt,
+    usedAt: item.usedAt,
+    tags: Array.isArray(item.tags) ? item.tags : [],
+    imageSize: item.imageSize || null,
+    imageBase64: imageBase64 || undefined
+  };
+}
+
+function ingestLanSyncItem(remote) {
+  if (!remote || !remote.signature) return false;
+  if (history.some((entry) => entry.signature === remote.signature || entry.id === remote.id)) return false;
+  const imageAssets = remote.imageBase64
+    ? writeSyncedImageAsset(remote.id || remote.signature, remote.imageBase64)
+    : {};
+  const kind = remote.kind || (imageAssets.imagePath ? 'image' : detectKind(remote.text || '', remote.html || '', null));
+  const item = {
+    id: remote.id || `${Date.now()}-${String(remote.signature).slice(0, 8)}`,
+    signature: remote.signature,
+    kind,
+    title: remote.title || truncate(remote.text || '', 80) || (imageAssets.imagePath ? 'Image from clipboard' : kindLabel(kind)),
+    text: remote.text || '',
+    html: remote.html || '',
+    groupText: remote.groupText || '',
+    imagePath: imageAssets.imagePath || '',
+    thumbnailPath: imageAssets.thumbnailPath || '',
+    imageSize: imageAssets.imageSize || remote.imageSize || null,
+    createdAt: remote.createdAt || new Date().toISOString(),
+    usedAt: remote.usedAt || remote.createdAt || new Date().toISOString(),
+    source: 'lan-sync',
+    tags: Array.isArray(remote.tags) ? remote.tags : inferTags(remote.text || '', kind),
+    favorite: false
+  };
+  history = [item, ...history].slice(0, MAX_ITEMS);
+  saveHistory();
+  broadcast();
+  return true;
+}
+
+function createLanSyncController() {
+  return new LanSync({
+    getState: () => ({
+      ...settings.lanSync,
+      pairedToken: decryptSecret(settings.lanSync?.pairedToken)
+    }),
+    setState: (next) => {
+      const prevToken = decryptSecret(settings.lanSync?.pairedToken);
+      const nextToken = String(next.pairedToken || '');
+      settings.lanSync = normalizeLanSyncSettings({
+        ...next,
+        pairedToken: nextToken
+          ? (nextToken === prevToken ? settings.lanSync.pairedToken : encryptSecret(nextToken))
+          : ''
+      });
+      saveSettings();
+    },
+    onStatus: (status) => broadcastLanSyncStatus(status),
+    onPeers: () => broadcastLanSyncStatus(),
+    onItem: (item) => {
+      try {
+        ingestLanSyncItem(item);
+      } catch (error) {
+        console.error('[lan-sync:item]', error);
+      }
+    },
+    serializeItem: serializeLanSyncItem,
+    getRecentItems: () => history.filter((item) => item.source !== 'lan-sync').slice(0, 20)
+  });
 }
 
 function encryptSecret(value) {
@@ -885,7 +1027,8 @@ function publicSettings() {
       status: settings.favoriteSync?.status || (loggedIn ? 'synced' : 'idle'),
       lastSyncedAt: settings.favoriteSync?.lastSyncedAt || '',
       lastError: settings.favoriteSync?.lastError || ''
-    }
+    },
+    lanSync: lanSyncPublicStatus()
   };
 }
 
@@ -1516,6 +1659,13 @@ function addItem(item) {
 
   saveHistory();
   broadcast();
+  if (item.source !== 'lan-sync' && lanSyncController) {
+    try {
+      lanSyncController.broadcastItem(item);
+    } catch (error) {
+      console.error('[lan-sync:broadcast]', error);
+    }
+  }
 }
 
 function nextClipboardPollDelay() {
@@ -2044,9 +2194,15 @@ function formatForAI(items, mode) {
 app.whenReady().then(async () => {
   loadHistory();
   loadSettings();
+  lanSyncController = createLanSyncController();
   if (settings.favoriteSync.enabled && decryptSecret(settings.favoriteSync.token)) {
     await syncFavoritesNow({ broadcastAfter: false }).catch((error) => {
       console.error('[favorite-sync:start]', error);
+    });
+  }
+  if (settings.lanSync?.enabled) {
+    await lanSyncController.start().catch((error) => {
+      console.error('[lan-sync:start]', error);
     });
   }
   applyLaunchAtLogin();
@@ -2094,7 +2250,8 @@ app.whenReady().then(async () => {
       favoriteSync: {
         ...settings.favoriteSync,
         enabled: Boolean(nextSettings?.favoriteSync?.enabled)
-      }
+      },
+      lanSync: settings.lanSync
     };
 
     const previousSettings = settings;
@@ -2116,6 +2273,49 @@ app.whenReady().then(async () => {
   });
   ipcMain.handle('favorites:login', async () => loginGitHubForFavorites());
   ipcMain.handle('favorites:logout', () => logoutGitHubForFavorites());
+  ipcMain.handle('lan-sync:status', () => lanSyncPublicStatus());
+  ipcMain.handle('lan-sync:set-enabled', async (_event, enabled) => {
+    if (!lanSyncController) lanSyncController = createLanSyncController();
+    const status = await lanSyncController.setEnabled(Boolean(enabled));
+    return { ok: true, settings: publicSettings(), lanSync: status };
+  });
+  ipcMain.handle('lan-sync:connect', async (_event, payload = {}) => {
+    if (!lanSyncController) lanSyncController = createLanSyncController();
+    if (!settings.lanSync.enabled) {
+      await lanSyncController.setEnabled(true);
+    }
+    try {
+      const status = await lanSyncController.connectToPeer({
+        host: payload.host,
+        port: payload.port,
+        pin: payload.pin
+      });
+      return { ok: true, settings: publicSettings(), lanSync: status };
+    } catch (error) {
+      return {
+        ok: false,
+        message: error?.message || '连接失败',
+        settings: publicSettings(),
+        lanSync: lanSyncPublicStatus()
+      };
+    }
+  });
+  ipcMain.handle('lan-sync:disconnect', async () => {
+    if (!lanSyncController) return { ok: true, settings: publicSettings(), lanSync: lanSyncPublicStatus() };
+    const status = lanSyncController.disconnectPeer();
+    return { ok: true, settings: publicSettings(), lanSync: status };
+  });
+  ipcMain.handle('lan-sync:unpair', async () => {
+    if (!lanSyncController) return { ok: true, settings: publicSettings(), lanSync: lanSyncPublicStatus() };
+    const status = await lanSyncController.unpair();
+    return { ok: true, settings: publicSettings(), lanSync: status };
+  });
+  ipcMain.handle('lan-sync:regenerate-pin', async () => {
+    if (!lanSyncController) lanSyncController = createLanSyncController();
+    if (!settings.lanSync.enabled) await lanSyncController.setEnabled(true);
+    const pin = lanSyncController.regeneratePin();
+    return { ok: true, pin, settings: publicSettings(), lanSync: lanSyncPublicStatus() };
+  });
   ipcMain.handle('item:copy', async (_event, id, options = {}) => {
     const item = history.find((entry) => entry.id === id);
     if (!item) return false;
@@ -2351,5 +2551,8 @@ app.on('before-quit', async (event) => {
   globalShortcut.unregisterAll();
   clearTimeout(pollTimer);
   clearTimeout(favoriteSyncTimer);
+  if (lanSyncController) {
+    lanSyncController.stop({ clearPairing: false }).catch(() => {});
+  }
   if (copyMonitorProcess) copyMonitorProcess.kill();
 });

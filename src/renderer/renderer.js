@@ -71,6 +71,19 @@ const els = {
   favoriteSyncLogout: document.querySelector('#favoriteSyncLogout'),
   favoriteSyncNow: document.querySelector('#favoriteSyncNow'),
   favoriteSyncStatus: document.querySelector('#favoriteSyncStatus'),
+  lanSyncEnabled: document.querySelector('#lanSyncEnabled'),
+  lanSyncDeviceState: document.querySelector('#lanSyncDeviceState'),
+  lanSyncLocalInfo: document.querySelector('#lanSyncLocalInfo'),
+  lanSyncPin: document.querySelector('#lanSyncPin'),
+  lanSyncStatus: document.querySelector('#lanSyncStatus'),
+  lanSyncPeer: document.querySelector('#lanSyncPeer'),
+  lanSyncPeerList: document.querySelector('#lanSyncPeerList'),
+  lanSyncHost: document.querySelector('#lanSyncHost'),
+  lanSyncPinInput: document.querySelector('#lanSyncPinInput'),
+  lanSyncRefreshPin: document.querySelector('#lanSyncRefreshPin'),
+  lanSyncConnect: document.querySelector('#lanSyncConnect'),
+  lanSyncDisconnect: document.querySelector('#lanSyncDisconnect'),
+  lanSyncUnpair: document.querySelector('#lanSyncUnpair'),
   settingsHint: document.querySelector('#settingsHint'),
   settingsSave: document.querySelector('#settingsSave'),
   favoriteCategories: document.querySelector('#favoriteCategories'),
@@ -811,6 +824,58 @@ function updateFavoriteSyncStatus(sync = {}) {
   els.favoriteSyncLastSynced.textContent = formatSyncTime(sync.lastSyncedAt) || '从未同步';
 }
 
+function lanSyncStatusLabel(sync = {}) {
+  if (!sync.enabled) return '未开启';
+  const labels = {
+    idle: '未开启',
+    listening: '等待配对',
+    waiting: '等待重连',
+    connecting: '正在连接...',
+    connected: '已连接',
+    error: '出错'
+  };
+  if (sync.status === 'error' && sync.lastError) return sync.lastError;
+  if (sync.lastError && sync.status === 'waiting') return sync.lastError;
+  return labels[sync.status] || '就绪';
+}
+
+function updateLanSyncStatus(sync = {}) {
+  if (!els.lanSyncEnabled) return;
+  els.lanSyncEnabled.checked = Boolean(sync.enabled);
+  els.lanSyncDeviceState.textContent = sync.deviceName
+    ? `${sync.deviceName}${sync.localAddress ? ` · ${sync.localAddress}` : ''}`
+    : (sync.enabled ? '已开启' : '未开启');
+  els.lanSyncLocalInfo.textContent = sync.localAddress
+    ? `${sync.localAddress}:${sync.port || ''}`
+    : (sync.enabled ? '获取中…' : '—');
+  els.lanSyncPin.textContent = sync.enabled && sync.pairingPin ? sync.pairingPin : (sync.paired ? '已配对' : '—');
+  els.lanSyncStatus.textContent = lanSyncStatusLabel(sync);
+  els.lanSyncPeer.textContent = sync.peer?.deviceName
+    ? `${sync.peer.deviceName}${sync.peer.host ? ` (${sync.peer.host})` : ''}`
+    : '无';
+
+  const connected = Boolean(sync.connected);
+  els.lanSyncConnect.hidden = connected;
+  els.lanSyncDisconnect.hidden = !connected;
+  els.lanSyncUnpair.hidden = !sync.paired && !connected;
+  els.lanSyncRefreshPin.disabled = !sync.enabled;
+  els.lanSyncConnect.disabled = !sync.enabled || connected;
+  els.lanSyncHost.disabled = !sync.enabled || connected;
+  els.lanSyncPinInput.disabled = !sync.enabled || connected;
+
+  const peers = Array.isArray(sync.peers) ? sync.peers : [];
+  if (!peers.length) {
+    els.lanSyncPeerList.innerHTML = '<div class="lan-peer-empty">暂无发现其他设备</div>';
+  } else {
+    els.lanSyncPeerList.innerHTML = peers.map((peer) => `
+      <button type="button" class="lan-peer-btn" data-host="${escapeHtml(peer.host)}" data-port="${escapeHtml(String(peer.port || ''))}" data-name="${escapeHtml(peer.deviceName || '')}">
+        <span>${escapeHtml(peer.deviceName || 'Mac')}</span>
+        <span>${escapeHtml(peer.host || '')}</span>
+      </button>
+    `).join('');
+  }
+}
+
 function moveGroupImage(offset) {
   const item = state.detailId ? findItem(state.detailId) : null;
   if (!item?.groupImages?.length) return;
@@ -826,6 +891,7 @@ async function openSettings() {
   els.launchAtLogin.checked = Boolean(current.launchAtLogin);
   els.defaultView.value = current.defaultView || 'list';
   updateFavoriteSyncStatus(current.favoriteSync);
+  updateLanSyncStatus(current.lanSync || {});
   els.settingsHint.textContent = '格式示例：Option+Space、Command+Shift+V、Command+Option+C';
   els.settingsOverlay.hidden = false;
 }
@@ -1410,6 +1476,7 @@ els.settingsSave.addEventListener('click', async () => {
   els.shortcutOne.value = displayShortcut(result.settings.shortcuts?.[0] || '');
   els.shortcutTwo.value = displayShortcut(result.settings.shortcuts?.[1] || '');
   updateFavoriteSyncStatus(result.settings.favoriteSync);
+  updateLanSyncStatus(result.settings.lanSync || {});
   els.settingsHint.textContent = `已保存：${result.settings.shortcuts.map(displayShortcut).join('、')}`;
   state.view = result.settings.defaultView || state.view;
   localStorage.setItem('clipView', state.view);
@@ -1470,6 +1537,83 @@ els.favoriteSyncNow.addEventListener('click', async () => {
   } finally {
     els.favoriteSyncNow.disabled = false;
   }
+});
+
+els.lanSyncEnabled.addEventListener('change', async () => {
+  els.lanSyncEnabled.disabled = true;
+  try {
+    const result = await window.clipAPI.setLanSyncEnabled(els.lanSyncEnabled.checked);
+    updateLanSyncStatus(result.lanSync || result.settings?.lanSync || {});
+    els.settingsHint.textContent = els.lanSyncEnabled.checked
+      ? '局域网同步已开启，把配对码给另一台 Mac'
+      : '局域网同步已关闭';
+  } catch (error) {
+    els.settingsHint.textContent = error?.message || '无法切换局域网同步';
+    els.lanSyncEnabled.checked = !els.lanSyncEnabled.checked;
+  } finally {
+    els.lanSyncEnabled.disabled = false;
+  }
+});
+
+els.lanSyncRefreshPin.addEventListener('click', async () => {
+  try {
+    const result = await window.clipAPI.regenerateLanSyncPin();
+    updateLanSyncStatus(result.lanSync || result.settings?.lanSync || {});
+    els.settingsHint.textContent = `新配对码：${result.pin || result.lanSync?.pairingPin || ''}`;
+  } catch (error) {
+    els.settingsHint.textContent = error?.message || '无法刷新配对码';
+  }
+});
+
+async function connectLanSyncFromInputs(hostOverride) {
+  const host = String(hostOverride || els.lanSyncHost.value || '').trim();
+  const pin = String(els.lanSyncPinInput.value || '').trim();
+  if (!host) {
+    els.settingsHint.textContent = '请选择附近设备或填写 IP';
+    return;
+  }
+  if (!pin) {
+    els.settingsHint.textContent = '请输入对方配对码';
+    return;
+  }
+  els.lanSyncConnect.disabled = true;
+  els.lanSyncStatus.textContent = '正在连接...';
+  try {
+    const result = await window.clipAPI.connectLanSync({ host, pin });
+    updateLanSyncStatus(result.lanSync || result.settings?.lanSync || {});
+    if (!result.ok) {
+      els.settingsHint.textContent = result.message || '连接失败';
+      return;
+    }
+    els.settingsHint.textContent = '已连接，复制内容会实时同步到对方历史';
+  } catch (error) {
+    els.settingsHint.textContent = error?.message || '连接失败';
+    const status = await window.clipAPI.getLanSyncStatus().catch(() => null);
+    if (status) updateLanSyncStatus(status);
+  } finally {
+    els.lanSyncConnect.disabled = false;
+  }
+}
+
+els.lanSyncConnect.addEventListener('click', () => connectLanSyncFromInputs());
+
+els.lanSyncPeerList.addEventListener('click', (event) => {
+  const button = event.target.closest('.lan-peer-btn');
+  if (!button) return;
+  els.lanSyncHost.value = button.dataset.host || '';
+  connectLanSyncFromInputs(button.dataset.host);
+});
+
+els.lanSyncDisconnect.addEventListener('click', async () => {
+  const result = await window.clipAPI.disconnectLanSync();
+  updateLanSyncStatus(result.lanSync || result.settings?.lanSync || {});
+  els.settingsHint.textContent = '已断开连接';
+});
+
+els.lanSyncUnpair.addEventListener('click', async () => {
+  const result = await window.clipAPI.unpairLanSync();
+  updateLanSyncStatus(result.lanSync || result.settings?.lanSync || {});
+  els.settingsHint.textContent = '已取消配对';
 });
 
 els.detailClose.addEventListener('click', closeDetail);
@@ -1626,6 +1770,7 @@ window.clipAPI.onCapturePaused((paused) => {
 window.clipAPI.onOpenSettings(openSettings);
 window.clipAPI.onWindowShowed(() => { if (!els.detailOverlay.hidden) closeDetail(); });
 window.clipAPI.onFavoriteSyncStatus(updateFavoriteSyncStatus);
+window.clipAPI.onLanSyncStatus(updateLanSyncStatus);
 
 window.clipAPI.getSettings().then((settings) => {
   if (!localStorage.getItem('clipView')) state.view = settings.defaultView || 'list';
