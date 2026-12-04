@@ -892,7 +892,7 @@ async function openSettings() {
   els.defaultView.value = current.defaultView || 'list';
   updateFavoriteSyncStatus(current.favoriteSync);
   updateLanSyncStatus(current.lanSync || {});
-  els.settingsHint.textContent = '格式示例：Option+Space、Command+Shift+V、Command+Option+C';
+  els.settingsHint.textContent = '格式示例：Command+Shift+V、Command+Control+K、Control+Q';
   els.settingsOverlay.hidden = false;
 }
 
@@ -1162,7 +1162,7 @@ function bindShortcutRecorder(input) {
 
     const shortcut = shortcutFromEvent(event);
     if (!shortcut || shortcut.split('+').length < 2) {
-      els.settingsHint.textContent = '请按组合键，例如 Option+Space 或 Command+Shift+V。';
+      els.settingsHint.textContent = '请按组合键，例如 Command+Shift+V 或 Command+Control+K。';
       return;
     }
 
@@ -1172,7 +1172,7 @@ function bindShortcutRecorder(input) {
 
   input.addEventListener('blur', () => {
     if (!els.settingsOverlay.hidden) {
-      els.settingsHint.textContent = '格式示例：Option+Space、Command+Shift+V、Command+Option+C';
+      els.settingsHint.textContent = '格式示例：Command+Shift+V、Command+Control+K、Control+Q';
     }
   });
 }

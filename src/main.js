@@ -20,7 +20,7 @@ const MIN_WINDOW_WIDTH = 640;
 const MIN_WINDOW_HEIGHT = 600;
 const THUMBNAIL_MAX_WIDTH = 640;
 const THUMBNAIL_MIN_WIDTH = 480;
-const FALLBACK_SHORTCUTS = ['Alt+Space', 'CommandOrControl+Shift+V'];
+const FALLBACK_SHORTCUTS = ['CommandOrControl+Shift+V'];
 const DEFAULT_SHORTCUT_KEYS = new Set(FALLBACK_SHORTCUTS.map(canonicalShortcutForComparison));
 const FAVORITES_SYNC_FILE = 'yclip-favorites.json';
 const WINDOW_LAYOUT_VERSION = 2;
@@ -54,7 +54,7 @@ let pendingHideTimer;
 let ignoreClipboardUntil = 0;
 let suppressBlurHideUntil = 0;
 let settings = {
-  shortcuts: ['Alt+Space', 'CommandOrControl+Shift+V', 'Control+Q'],
+  shortcuts: ['CommandOrControl+Shift+V'],
   launchAtLogin: false,
   defaultView: 'list',
   windowBounds: null,
@@ -89,10 +89,11 @@ const MAIN_WINDOW_TOP_LEVEL = 'floating';
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
-  // Give the existing instance 2s to respond (show its window).
-  // If the socket is stale / process is hung, Electron will have already
-  // failed the IPC and we just exit — the user can try again.
-  setTimeout(() => app.exit(0), 2000);
+  // Primary instance receives 'second-instance' and shows the window.
+  // Exit immediately — continuing would create a duplicate window/tray and
+  // then die shortly after, which looks like a crash when opened from Spotlight.
+  app.exit(0);
+  process.exit(0);
 }
 
 function dataPath() {
@@ -800,17 +801,14 @@ function normalizeShortcutList(value, fallback = FALLBACK_SHORTCUTS) {
     .filter(Boolean)
     .filter((shortcut) => {
       const key = canonicalShortcutForComparison(shortcut);
+      // Never keep Option/Alt+Space — user does not want this hotkey.
+      if (key === 'Alt+Space' || key === 'Option+Space') return false;
       if (seen.has(key)) return false;
       seen.add(key);
       return true;
     });
 
-  const hasCustomShortcut = shortcuts.some((shortcut) => !DEFAULT_SHORTCUT_KEYS.has(canonicalShortcutForComparison(shortcut)));
-  const visibleShortcuts = hasCustomShortcut
-    ? shortcuts.filter((shortcut) => !DEFAULT_SHORTCUT_KEYS.has(canonicalShortcutForComparison(shortcut)))
-    : shortcuts;
-
-  return visibleShortcuts.length ? visibleShortcuts : [...fallback];
+  return shortcuts.length ? shortcuts : [...fallback];
 }
 
 function loadSettings() {
@@ -1249,6 +1247,15 @@ function registerConfiguredShortcuts(shortcuts = settings.shortcuts) {
     if (ok) registeredShortcuts.push(shortcut);
     else if (requestedSet.has(shortcut)) failed.push(shortcut);
   });
+
+  // If every configured shortcut failed (e.g. Control+Q conflict), keep the app
+  // reachable via the default hotkeys so it doesn't look "broken / unopenable".
+  if (!registeredShortcuts.length) {
+    FALLBACK_SHORTCUTS.forEach((shortcut) => {
+      const ok = globalShortcut.register(shortcut, toggleWindow);
+      if (ok) registeredShortcuts.push(shortcut);
+    });
+  }
   return failed;
 }
 
@@ -1437,7 +1444,10 @@ function restoreMainWindowBounds() {
 
 function prepareMainWindowForOverlay() {
   if (!mainWindow) return;
-  mainWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  mainWindow.setVisibleOnAllWorkspaces(true, {
+    visibleOnFullScreen: true,
+    skipTransformProcessType: process.platform === 'darwin'
+  });
   mainWindow.setAlwaysOnTop(true, MAIN_WINDOW_TOP_LEVEL);
   if (!restoreMainWindowBounds()) {
     const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
@@ -1482,15 +1492,7 @@ function showMainWindow() {
   suppressBlurHideUntil = Date.now() + 1800;
   cancelPendingHide();
   prepareMainWindowForOverlay();
-  app.show();
-  if (mainWindow.isMinimized()) mainWindow.restore();
-  mainWindow.show();
-  mainWindow.moveTop();
-  // Accessory-policy apps need to steal activation, otherwise macOS
-  // switches to the Desktop Space instead of overlaying the window on
-  // top of another app's fullscreen Space.
-  if (process.platform === 'darwin') app.focus({ steal: true });
-  mainWindow.focus();
+  showPreparedMainWindow();
   broadcast({ force: true });
   mainWindow.webContents.send('window:showed');
   scheduleClipboardPoll(COPY_WINDOW_POLL_MS);
@@ -1501,15 +1503,21 @@ function handleDisplayLayoutChange() {
   prepareMainWindowForOverlay();
 }
 
+function showPreparedMainWindow() {
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  if (process.platform === 'darwin') {
+    mainWindow.showInactive();
+  } else {
+    mainWindow.show();
+  }
+  mainWindow.moveTop();
+  mainWindow.focus();
+}
+
 function restoreMainWindowAfterPreview() {
   if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible()) return;
   clearTimeout(blurHideTimer);
-  mainWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
-  mainWindow.setAlwaysOnTop(true, MAIN_WINDOW_TOP_LEVEL);
-  if (mainWindow.isMinimized()) mainWindow.restore();
-  mainWindow.show();
-  if (process.platform === 'darwin') app.focus({ steal: true });
-  mainWindow.focus();
+  showPreparedMainWindow();
 }
 
 function quitApp() {
@@ -2017,16 +2025,7 @@ function createWindow() {
       quitApp();
     }
   });
-  mainWindow.once('ready-to-show', () => {
-    suppressBlurHideUntil = Date.now() + 1800;
-    cancelPendingHide();
-    prepareMainWindowForOverlay();
-    app.show();
-    mainWindow.show();
-    mainWindow.moveTop();
-    if (process.platform === 'darwin') app.focus({ steal: true });
-    mainWindow.focus();
-  });
+  mainWindow.once('ready-to-show', showMainWindow);
   mainWindow.on('show', cancelPendingHide);
   mainWindow.on('moved', queueMainWindowBoundsSave);
   mainWindow.on('resized', queueMainWindowBoundsSave);
@@ -2100,7 +2099,10 @@ function createPreviewWindow(item) {
     }
   });
   previewWindows.add(nextPreviewWindow);
-  nextPreviewWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  nextPreviewWindow.setVisibleOnAllWorkspaces(true, {
+    visibleOnFullScreen: true,
+    skipTransformProcessType: process.platform === 'darwin'
+  });
   nextPreviewWindow.setAlwaysOnTop(true, MAIN_WINDOW_TOP_LEVEL);
 
   nextPreviewWindow.loadFile(path.join(__dirname, 'renderer', 'preview.html'));
@@ -2192,6 +2194,7 @@ function formatForAI(items, mode) {
 }
 
 app.whenReady().then(async () => {
+  if (!gotSingleInstanceLock) return;
   loadHistory();
   loadSettings();
   lanSyncController = createLanSyncController();
@@ -2522,10 +2525,12 @@ app.whenReady().then(async () => {
   });
 });
 
-app.on('second-instance', (_event, _argv, _cwd, additionalData) => {
+app.on('second-instance', () => {
+  // Spotlight / Finder re-launch should always surface the panel on the display
+  // under the cursor — otherwise dual-monitor layouts can leave it on the other screen.
+  if (!mainWindow || mainWindow.isDestroyed()) createWindow();
   showMainWindow();
-  // Acknowledge to the second instance that we responded (prevents its timeout exit)
-  return true;
+  centerMainWindowOnActiveDisplay();
 });
 
 app.on('activate', () => {
